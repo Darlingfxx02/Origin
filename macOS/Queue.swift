@@ -10,6 +10,7 @@ struct Recording: Codable, Identifiable {
     let id, title, artist, storage, oid: String
     let bytes: Int
     var durationMs: Int? = nil
+    var album: String? = nil
 
     var source: URL {
         get throws {

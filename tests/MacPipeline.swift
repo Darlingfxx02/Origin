@@ -7,6 +7,7 @@ private final class FakeSpotify: ImportDriver {
     var batches = [Int]()
     var settled = 0
     var failures = Set<Int>()
+    var missingDespiteTotal = Set<Int>()
     var cancelAfter: Int?
     var journal: URL
     init(_ url: URL) { journal = url }
@@ -46,7 +47,7 @@ private final class FakeSpotify: ImportDriver {
     }
     func visibleMatches(_ files: [URL]) async throws -> Set<Int> {
         precondition(files == uploading)
-        return Set(files.indices).subtracting(failures)
+        return Set(files.indices).subtracting(failures).subtracting(missingDespiteTotal)
     }
 }
 
@@ -134,6 +135,11 @@ private final class FakeSpotify: ImportDriver {
         let extra = (116...120).map { Recording(id:"\($0)",title:"demo",artist:"example",storage:"01",oid:"test-\($0)",bytes:12) }
         try await big.run(tracks+extra,test:false,driver:client,root:root,load:load)
         precondition(client.batches == Array(repeating:10,count:12)+[1] && big.received.count == 121)
+        let staleURL = base.appendingPathComponent("stale.json")
+        let stale = ImportState(journal:staleURL), counts = FakeSpotify(staleURL)
+        counts.missingDespiteTotal = [1]
+        try await stale.run(Array(tracks.prefix(3)),test:false,driver:counts,root:root,load:load)
+        precondition(stale.unconfirmed == ["1"] && stale.ledger.submitted == ["test-0","test-2"])
         if ProcessInfo.processInfo.environment["ORIGIN_TEST_FULL_CATALOG"] == "1" {
             let catalog = try JSONDecoder().decode(LibraryIndex.self,from:Data(contentsOf:URL(fileURLWithPath:"catalog/replacements.json")))
             var seen = Set<String>()

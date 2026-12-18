@@ -350,11 +350,9 @@ final class ImportState: ObservableObject {
             self.status = "В «Импортировано» — \(n) из \(sent.count). Ждём окончания обработки…"
         }
         try Task.checkCancellation()
-        var confirmed = Set(pending.indices)
-        if added != pending.count {
-            confirmed = try await driver.visibleMatches(files)
-            if confirmed.count > added { confirmed = [] }
-        }
+        // A matching total alone cannot identify which files arrived.
+        var confirmed = try await driver.visibleMatches(files)
+        if confirmed.count > added { confirmed = [] }
         try Task.checkCancellation()
         var next = ledger
         next.accepted(confirmed:Set(confirmed.map { pending[$0].oid }))

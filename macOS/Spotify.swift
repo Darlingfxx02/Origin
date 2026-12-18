@@ -34,26 +34,50 @@ struct ImportLabel {
         guard duration.isFinite, (0...86400).contains(duration) else { throw Problem("Неизвестная длительность") }
         let fields = try await asset.load(.commonMetadata)
         let name = AVMetadataItem.metadataItems(from: fields, filteredByIdentifier: .commonIdentifierTitle).first
-        let title = try await name?.load(.stringValue)
+        var title = try await name?.load(.stringValue)
+        // AVFoundation can expose a FLAC title only as a Vorbis comment.
+        // Spotify displays that tag instead of the prepared filename.
+        if title?.isEmpty != false, file.pathExtension.lowercased() == "flac" {
+            for format in try await asset.load(.availableMetadataFormats) {
+                let metadata = try await asset.loadMetadata(for:format)
+                if let tag = metadata.first(where:{ $0.identifier?.rawValue.lowercased() == "vorb/title" }),
+                   let value = try await tag.load(.stringValue), !normalized(value).isEmpty {
+                    title = value
+                    break
+                }
+            }
+        }
         return Self(title: normalized(title ?? file.deletingPathExtension().lastPathComponent), seconds: Int(duration))
     }
+    static func key(_ value: String) -> String {
+        normalized(value.replacingOccurrences(of: "\u{feff}", with: "")).lowercased()
+    }
+    static func length(_ text: String) -> Int? {
+        let parts = text.split(separator: ":")
+        guard parts.count == 2, let m = Int(parts[0]), let s = Int(parts[1]),
+              (0...1440).contains(m), (0...59).contains(s) else { return nil }
+        return m*60 + s
+    }
+    // The playing row can have an empty index cell. Other rows may
+    // omit their album. Never infer the title column from row length.
+    static func titleIndex(_ row: [String]) -> Int {
+        row.count >= 3 && (row[0].isEmpty || Int(row[0]) != nil) ? 1 : 0
+    }
     func matches(_ row: [String]) -> Bool {
-        guard !title.isEmpty, row.contains(title) else { return false }
-        return row.contains { text in
-            let parts = text.split(separator: ":")
-            guard parts.count == 2, let m = Int(parts[0]), let s = Int(parts[1]),
-                  (0...1440).contains(m), (0...59).contains(s) else { return false }
-            return abs(60*m + s - seconds) <= 1
-        }
+        guard !title.isEmpty, seconds > 0, let last = row.last, let duration = Self.length(last),
+              abs(duration - seconds) <= 1 else { return false }
+        return Self.key(row[Self.titleIndex(row)]) == Self.key(title)
     }
     static func catalog(_ track: Recording) -> Self {
         Self(title: normalized(track.title), seconds: (track.durationMs ?? -100_000) / 1000)
     }
     static func confirmed(_ labels: [Self], rows: [[String]]) -> Set<Int> {
+        let byTitle = Dictionary(grouping: labels.indices, by: { key(labels[$0].title) })
         var ids = Set<Int>()
         for row in rows {
-            let hits = labels.indices.filter { labels[$0].matches(row) }
-            if hits.count == 1 { ids.insert(hits[0]) }
+            guard row.count > 1, let candidates = byTitle[key(row[titleIndex(row)])] else { continue }
+            let hits = candidates.filter { labels[$0].matches(row) }
+            if hits.count == 1, let hit = hits.first { ids.insert(hit) }
         }
         return ids
     }
@@ -140,6 +164,29 @@ struct CloudSnapshot {
     var processing = [[String]]()
     var failed = [[String]]()
 
+    // Imported files often show the uploader in place of the artist. Never
+    // infer a recording solely from a common title or from an album cell.
+    func existing(in catalog: [Recording]) -> Set<String> {
+        let byTitle = Dictionary(grouping: catalog, by: { ImportLabel.key($0.title) })
+        var matches = Set<String>()
+        for row in completed {
+            guard row.count >= 4, let last = row.last, let seconds = ImportLabel.length(last) else { continue }
+            let i = ImportLabel.titleIndex(row)
+            let title = ImportLabel.key(row[i]), artist = ImportLabel.key(row[i+1])
+            let album = row.count >= i+5 ? ImportLabel.key(row[i+2]) : ""
+            guard !title.isEmpty, let candidates = byTitle[title] else { continue }
+            let hits = Set(candidates.compactMap { track -> String? in
+                guard let ms = track.durationMs, ms > 0, abs(ms/1000 - seconds) <= 1 else { return nil }
+                let expected = ImportLabel.key(track.album ?? "")
+                if !expected.isEmpty && !album.isEmpty && expected != album { return nil }
+                guard !album.isEmpty && album == expected || !artist.isEmpty && artist == ImportLabel.key(track.artist) else { return nil }
+                return track.oid
+            })
+            if hits.count == 1, let oid = hits.first { matches.insert(oid) }
+        }
+        return matches
+    }
+
     static func isError(_ text: String) -> Bool {
         text.range(of: #"ошибка импорта|не удалось импортировать|сбой импорта|не удалось загрузить|import failed|upload failed|couldn.t import|import error"#, options: [.regularExpression,.caseInsensitive]) != nil
     }
@@ -162,6 +209,33 @@ struct CloudSnapshot {
         return tracks.indices.filter { i in
             problems.contains(i) && !(completed + processing).contains(where: names[i].matches)
         }.map { tracks[$0] }
+    }
+}
+
+struct ImportStillProcessing: LocalizedError {
+    var errorDescription: String? { "Spotify ещё обрабатывает файлы. Дождитесь завершения импорта." }
+}
+
+// Spotify mounts only part of a long grid. AXARIARowIndex includes the
+// header at index 1. Never interpret an unmounted row as an absent track.
+struct ImportPages {
+    let total: Int
+    private(set) var rows = [Int:[String]]()
+    init(total: Int) { self.total = total }
+    mutating func record(index: Int, cells: [String], progress: Bool) throws {
+        guard index >= 2 && index - 1 <= total else { throw Problem("Список Spotify изменился. Повторите сверку.") }
+        guard !progress && !cells.contains(where: CloudSnapshot.isBusy) else {
+            throw ImportStillProcessing()
+        }
+        guard !cells.isEmpty, cells.contains(where: CloudSnapshot.isError) || cells.last.flatMap(ImportLabel.length) != nil
+        else { return }
+        rows[index] = cells
+    }
+    func result() throws -> CloudSnapshot {
+        guard rows.count == total else { throw Problem("Не удалось прочитать все строки «Импортировано». Повторите сверку.") }
+        var state = CloudSnapshot(count:total)
+        for i in rows.keys.sorted() { state.add(rows[i]!,imported:true,progress:false) }
+        return state
     }
 }
 
@@ -229,6 +303,22 @@ struct Node {
     // A previous folder can contain thousands of files. Never enumerate its rows to find controls.
     func named(_ name: String) -> Node? { walk(skipFileLists: true) { $0.identifier == name } }
     func audioURL() -> URL? { walk(limit: 35) { $0.file != nil }?.file }
+    func importCells() -> ([String], Bool) {
+        var cells = [String](), active = false
+        _ = walk(limit:90) { item in
+            if item.role == "AXProgressIndicator" { active = true }
+            if item.role == "AXStaticText" { cells.append(item.text) }
+            return false
+        }
+        // Preserve the empty number column in a playing row so that a
+        // numeric song title cannot be mistaken for the track number.
+        if let first = cells.first, Int(first) != nil,
+           let column = children.first, column.role == "AXCell",
+           column.walk(limit:20, match:{ $0.role == "AXStaticText" }) == nil {
+            cells.insert("", at:0)
+        }
+        return (cells,active)
+    }
     // macOS may add a non-file grouping row (for example "Today") to AXRows.
     func labels(skipRows: Bool = false) -> [String] {
         var result = [String]()
@@ -246,6 +336,7 @@ struct Node {
 final class SpotifyDriver {
     var focusChanged: (@MainActor (Bool) -> Void)?
     private var lastDirectory: URL?
+    private var settledRows: [[String]]?
     private let app: Node
     private let process: NSRunningApplication
     private let importButtons = ["Импортировать", "Import"]
@@ -517,16 +608,72 @@ final class SpotifyDriver {
         for table in tables {
             for row in table.list("AXRows").dropFirst() {
                 try Task.checkCancellation()
-                var cells = [String](), active = false
-                _ = row.walk(limit: 90) { item in
-                    if item.role == "AXProgressIndicator" { active = true }
-                    if item.role == "AXStaticText" { cells.append(item.text) }
-                    return false
-                }
+                let (cells,active) = row.importCells()
                 result.add(cells, imported: CFEqual(table.el,grid.el), progress: active)
             }
         }
         return result
+    }
+
+    func completeSnapshot(includeLocal: Bool = false) async throws -> CloudSnapshot {
+        let expected = try await library()
+        var pages = ImportPages(total:expected)
+        var stalled = 0
+        var scrolled = false
+        var local = Set<[String]>()
+        while true {
+            try ready()
+            guard panel() == nil, let w = window, page(w), w.button(importButtons) != nil,
+                  let (main,grid,total) = cloudTable(w), total == expected else {
+                throw Problem("Во время сверки список Spotify изменился. Откройте «Добавленные файлы» и повторите.")
+            }
+            let before = pages.rows.count
+            let mounted = grid.list("AXRows").dropFirst()
+            var indexed = [(Int,Node)]()
+            for (offset,row) in mounted.enumerated() {
+                try Task.checkCancellation()
+                guard let index = row.attribute("AXARIARowIndex") as? Int ?? (mounted.count == total ? offset+2 : nil) else { continue }
+                indexed.append((index,row))
+                if pages.rows[index] != nil { continue }
+                let (cells,active) = row.importCells()
+                try pages.record(index:index,cells:cells,progress:active)
+            }
+            guard grid.attribute("AXARIARowCount") as? Int == expected+1 else {
+                throw Problem("Список изменился во время сверки. Повторите импорт.")
+            }
+            if includeLocal {
+                _ = main.walk(skipRows:true) { node in
+                    if node.role == "AXTable", !CFEqual(node.el,grid.el) {
+                        for row in node.list("AXRows").dropFirst() {
+                            let (cells,_) = row.importCells()
+                            if cells.contains(where:CloudSnapshot.isError) { local.insert(cells) }
+                        }
+                    }
+                    return false
+                }
+            }
+            if pages.rows.count == total {
+                var result = try pages.result()
+                for cells in local { result.add(cells,imported:false,progress:false) }
+                if scrolled, let button = w.button(importButtons) {
+                    _ = AXUIElementPerformAction(button.el, "AXScrollToVisible" as CFString)
+                }
+                return result
+            }
+            stalled = before == pages.rows.count ? stalled+1 : 0
+            guard stalled < 12 else { return try pages.result() }
+            // Use only Spotify's own row action. No pointer, keyboard, or
+            // scrolling in any other application's window.
+            if let missing = (2..<(total+2)).first(where: { pages.rows[$0] == nil }),
+               let first = indexed.first, let last = indexed.last {
+                let edge = missing < first.0 ? first.1 : last.1
+                if stalled.isMultiple(of:3) {
+                    scrolled = true
+                    _ = AXUIElementPerformAction(edge.el, "AXScrollToVisible" as CFString)
+                }
+            }
+            try await Task.sleep(nanoseconds:240_000_000)
+        }
     }
 
     func library() async throws -> Int {
@@ -652,9 +799,14 @@ final class SpotifyDriver {
     }
 
     func visibleMatches(_ files: [URL]) async throws -> Set<Int> {
+        guard !files.isEmpty else { return [] }
         var labels = [ImportLabel]()
         for file in files { labels.append(try await ImportLabel.read(file)) }
-        return ImportLabel.confirmed(labels, rows: try snapshot().completed)
+        if let rows = settledRows {
+            settledRows = nil
+            return ImportLabel.confirmed(labels, rows:rows)
+        }
+        return ImportLabel.confirmed(labels, rows: try await completeSnapshot().completed)
     }
 
     // Only wait for the review to disappear and the library import action
@@ -684,15 +836,33 @@ final class SpotifyDriver {
     func settle(previous: Int, count: Int, progress: (Int) -> Void) async throws -> Int {
         var tracker = ImportProgress(previous: previous, count: count)
         var reported: Int?
-        return try await wait("Spotify не подтвердил импорт. Проверьте отправленные партии.",
-                              seconds: 1200, interval: 2000) {
-            let time = ProcessInfo.processInfo.systemUptime
-            guard let state = try? self.snapshot() else {
-                return try tracker.observe(nil, busy: true, now: time)
+        settledRows = nil
+        let clock = ProcessInfo.processInfo
+        let deadline = clock.systemUptime + 1200
+        repeat {
+            try ready()
+            let state = try? snapshot()
+            if let state {
+                let n = state.successfulCount - previous
+                if (0...count).contains(n), n != reported { reported = n; progress(n) }
             }
-            let n = state.successfulCount - previous
-            if (0...count).contains(n), n != reported { reported = n; progress(n) }
-            return try tracker.observe(state.successfulCount, busy: !state.processing.isEmpty, now: time)
-        }
+            if let added = try tracker.observe(state?.successfulCount, busy:state?.processing.isEmpty != true,
+                                               now:clock.systemUptime) {
+                // Off-screen rows can still be uploading even when the counter
+                // is stable. Keep the files until every page is settled.
+                do {
+                    let all = try await completeSnapshot()
+                    if all.successfulCount == previous + added {
+                        settledRows = all.completed
+                        return added
+                    }
+                } catch is ImportStillProcessing {
+                    // The next poll starts a new stability interval.
+                }
+                tracker = ImportProgress(previous:previous,count:count)
+            }
+            try await Task.sleep(nanoseconds:2_000_000_000)
+        } while clock.systemUptime < deadline
+        throw Problem("Spotify не подтвердил импорт. Проверьте отправленные партии.")
     }
 }

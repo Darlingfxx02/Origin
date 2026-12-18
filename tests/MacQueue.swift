@@ -135,6 +135,35 @@ struct Tests {
         let labels = [ImportLabel(title:"A",seconds:33),ImportLabel(title:"B",seconds:140)]
         precondition(ImportLabel.confirmed(labels, rows:[["A","0:33"],["B","1:00"]]) == [0])
         precondition(ImportLabel.confirmed([labels[0],labels[0]],rows:[["A","0:33"]]).isEmpty)
+        // Pages can overlap and the playing row has no leading row number.
+        var pages = ImportPages(total: 3)
+        let a = ["1","\u{feff}Example","Uploader","Release","Today","2:33"]
+        let b = ["Someone else","Uploader","Example","Today","2:33"]
+        let c = ["3","Other","Artist","Record","Today","0:48"]
+        try pages.record(index:3,cells:b,progress:false)
+        try pages.record(index:4,cells:c,progress:false)
+        expectFailure { try pages.result() }
+        try pages.record(index:3,cells:b,progress:false)
+        expectFailure { try pages.record(index:1,cells:a,progress:false) }
+        expectFailure { try pages.record(index:2,cells:a,progress:true) }
+        try pages.record(index:2,cells:a,progress:false)
+        let complete = try pages.result()
+        let exact = Recording(id:"91",title:"example",artist:"Artist",storage:"01",oid:"one",bytes:1,durationMs:154000,album:"Release")
+        let wrong = Recording(id:"92",title:"Example",artist:"Artist",storage:"01",oid:"two",bytes:1,durationMs:153000,album:"Different")
+        let ambiguous = Recording(id:"93",title:"example",artist:"Artist",storage:"01",oid:"three",bytes:1,durationMs:153000,album:"Release")
+        precondition(complete.completed == [a,b,c])
+        precondition(complete.existing(in:[exact,wrong]) == ["one"])
+        precondition(complete.existing(in:[exact,ambiguous]).isEmpty)
+        var localOnly = CloudSnapshot(count:0)
+        localOnly.add(a,imported:false,progress:false)
+        precondition(localOnly.existing(in:[exact]).isEmpty)
+        precondition(!ImportLabel.catalog(exact).matches(b))
+        let numeric = ImportLabel(title:"2021",seconds:128)
+        precondition(numeric.matches(["","2021","Uploader","Release","Today","2:08"]))
+        precondition(!numeric.matches(["2021","Different","Artist","Release","Today","2:08"]))
+        precondition(!numeric.matches(["Different","2021","Release","Today","2:08"]))
+        precondition(!ImportLabel.catalog(exact).matches(["Another","Example","Release","Today","2:33"]))
+        precondition(numeric.matches(["8","2021","Uploader","Today","2:08"]))
         var partial = Checkpoint()
         try partial.beforePress(plan.groups[0])
         let matched = Set(plan.groups[0].prefix(9).map(\.oid))

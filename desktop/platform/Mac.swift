@@ -124,7 +124,7 @@ private typealias Object = [String: Any]
         case "resolve":
             guard importer.blocked else { throw Problem("Сначала проверьте очередь.") }
             let driver = try SpotifyDriver()
-            let latest = try driver.snapshot(includeLocal:true)
+            let latest = try await driver.completeSnapshot(includeLocal:true)
             guard latest.processing.isEmpty else { throw Problem("Дождитесь окончания обработки в Spotify.") }
             let refreshed = try await importer.recoverCachedBatch(importer.tracks,using:driver)
             guard latest.retryCandidates(retry).count == retry.count,
@@ -156,17 +156,22 @@ private typealias Object = [String: Any]
                 let tracks = ids.compactMap { lookup[$0] }
                 guard !ids.isEmpty && tracks.count == ids.count && tracks.allSatisfy({seen.insert($0.oid).inserted})
                 else { throw Problem("Проверьте состав очереди.") }
+                emit(["kind":"progress","text":"Сверяем очередь с разделом «Импортировано» в Spotify…"])
+                let driver = try SpotifyDriver()
+                let state = try await driver.completeSnapshot(includeLocal: !prior.isEmpty)
+                guard state.processing.isEmpty else { throw Problem("Spotify ещё обрабатывает файлы. Дождитесь завершения импорта.") }
                 if !prior.isEmpty, !identity.isEmpty {
-                    let driver = try SpotifyDriver()
-                    _ = try await driver.library()
-                    let state = try driver.snapshot(includeLocal:true)
-                    guard state.processing.isEmpty else { throw Problem("Spotify ещё обрабатывает файлы. Дождитесь завершения импорта.") }
                     retry = importer.reviewFailures(tracks, snapshot:state)
                     prior.subtract(retry.map(\.oid))
                 }
+                // Treat matches as skips for this run only. Never offer to
+                // remove a like for them, or write guesses to the journal.
+                let uncertain = Set(importer.ledger.uncertain)
+                let hadJournal = !prior.isEmpty
+                prior.formUnion(state.existing(in:rows).subtracting(uncertain))
                 importer.tracks = tracks.filter { !prior.contains($0.oid) }
-                if !importer.blocked && prior.isEmpty && !identity.isEmpty {
-                    recovered = try await importer.recoverCachedBatch(importer.tracks, using: SpotifyDriver(), afterReset: true)
+                if !importer.blocked && !hadJournal && !identity.isEmpty {
+                    recovered = try await importer.recoverCachedBatch(importer.tracks, using: driver, afterReset: true)
                 }
                 emit(["kind":"skipped","ids":tracks.filter {prior.contains($0.oid)}.map(\.id)])
             }
