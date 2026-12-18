@@ -33,7 +33,7 @@ for i in {1..11}; do
     -metadata "title=Origin Preview $i" -metadata artist=Origin -metadata 'album=Origin Preview' \
     -q:a 7 "$res/Preview/Test-$i.mp3"
 done
-codesign --force --sign - --timestamp=none "$bundle"
+bash desktop/platform/codesign.sh "$bundle"
 codesign --verify --deep --strict "$bundle"
 ditto -c -k --norsrc --noextattr --keepParent "$bundle" "$work/Origin-Mac.zip"
 if [ -d "$dest/Origin.app" ]; then mv "$dest/Origin.app" "$work/old.app"; fi

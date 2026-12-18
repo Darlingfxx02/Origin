@@ -88,14 +88,32 @@ namespace Origin {
             throw new InvalidOperationException(failure);
         }
 
-        public static async Task Present(string[] files, IProgress<string> progress, CancellationToken stop, Action submitting=null) {
+        internal sealed class ProgressCounter {
+            int last=-1,stable;
+            double since;
+            internal bool Observe(int before,int count,int total,bool busy,double seconds) {
+                if(busy || total<0) {last=-1;stable=0;return false;}
+                int added=total-before;
+                if(added<0 || added>count) throw new IOException("Во время отправки изменился список файлов Spotify.");
+                if(last!=total) {last=total;stable=0;since=seconds;}
+                if(++stable<3) return false;
+                if(added==0 && seconds-since>=90) throw new IOException("Spotify не добавил ни одного файла. Проверьте раздел «Добавленные файлы».");
+                return added==count || (added>0 && seconds-since>=30);
+            }
+        }
+        public static async Task Present(string[] files, IProgress<string> progress, CancellationToken stop, Action submitting=null,
+            Func<string[],Task<string[]>> prepare=null,Action<string[],int> settled=null) {
             const string missing = "Откройте «Добавленные файлы» в Spotify. Если в вашем клиенте нет импорта, используйте локальные файлы.";
             var apps=Process.GetProcessesByName("Spotify").Where(p=>p.MainWindowHandle!=IntPtr.Zero).ToArray();
             if(apps.Length!=1) throw new InvalidOperationException(missing);
             var app=apps[0];
             var window=AutomationElement.FromHandle(app.MainWindowHandle);
             int batch=0, expected=-1;
-            foreach(var group in Groups(files)) {
+            foreach(var originals in Groups(files)) {
+                stop.ThrowIfCancellationRequested();
+                if(prepare!=null) progress.Report("Готовим копии для Spotify…");
+                var group=prepare==null ? originals : await prepare(originals);
+                if(group.Length!=originals.Length) throw new IOException("Не удалось подготовить партию.");
                 string input=Paths(group);
                 var labels=Labels(window);
                 int before=Count(labels);
@@ -137,18 +155,27 @@ namespace Origin {
                 } else {
                     progress.Report(msg+" · Проверьте файлы в Spotify ("+group.Length+") и нажмите «Импортировать».");
                 }
-                expected=before+group.Length;
-                int stable=0;
+                var counter=new ProgressCounter();
+                var clock=Stopwatch.StartNew();
+                int reported=-1;
                 await Wait(()=>{
                     var state=Labels(window);
                     if (state.Any(t=>Regex.IsMatch(t,"ошибка импорта|не удалось импортировать|import failed|upload failed",RegexOptions.IgnoreCase)))
                         throw new IOException("Spotify сообщил об ошибке импорта.");
                     bool ready=state.Intersect(pages).Any() && !state.Intersect(titles).Any() &&
-                        Count(state)==expected && Button(window,open)!=null && !state.Any(t=>Regex.IsMatch(t,
+                        Button(window,open)!=null && !state.Any(t=>Regex.IsMatch(t,
                         "загружается|обработка|обрабатывается|processing|uploading",RegexOptions.IgnoreCase));
-                    stable=ready?stable+1:0;
-                    return stable>=3 ? "ok" : null;
+                    int total=Count(state);
+                    if(total>=before && total!=reported) {
+                        reported=total;
+                        progress.Report(msg+" · Spotify добавил "+(total-before)+" из "+group.Length+". Проверяем результат…");
+                    }
+                    if(!counter.Observe(before,group.Length,total,!ready,clock.Elapsed.TotalSeconds)) return null;
+                    if(settled==null && total!=before+group.Length) throw new IOException("Проверьте последнюю партию в Spotify.");
+                    expected=total;
+                    return "ok";
                 },"Проверьте отправленные треки в Spotify. Повторной отправки не будет.",stop,1200);
+                if(settled!=null) settled(originals,expected-before);
             }
         }
     }

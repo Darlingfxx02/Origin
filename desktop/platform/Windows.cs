@@ -33,6 +33,40 @@ namespace Origin {
         static CancellationTokenSource active;
         static string[] installed, installedIds;
         static readonly string folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyMusic), "Origin");
+        // A temporary batch keeps Spotify metadata separate from verified originals in Music.
+        static async Task<string> PrepareFile(string source,string id,string dir,CancellationToken stop) {
+            var ext=Path.GetExtension(source);
+            var target=Path.Combine(dir,Path.GetFileNameWithoutExtension(source));
+            stop.ThrowIfCancellationRequested();
+            if(new[]{".m4a",".mp3",".aac"}.Contains(ext)) {
+                var filter=Environment.GetEnvironmentVariable("ORIGIN_FILTER");
+                if(String.IsNullOrEmpty(filter) || !Path.IsPathRooted(filter)) throw new IOException("Перезапустите Origin.");
+                using(var proc=Process.Start(new ProcessStartInfo(filter,"--prepare-import "+id){
+                    UseShellExecute=false,CreateNoWindow=true,RedirectStandardInput=true,RedirectStandardOutput=true
+                }))
+                using(var reg=stop.Register(()=>{try{proc.Kill();}catch(InvalidOperationException){}}))
+                using(var input=File.OpenRead(source))
+                using(var output=new FileStream(target+".mp3",FileMode.CreateNew,FileAccess.Write,FileShare.None)) {
+                    try {
+                        await input.CopyToAsync(proc.StandardInput.BaseStream,81920,stop);
+                        proc.StandardInput.Close();
+                        await proc.StandardOutput.BaseStream.CopyToAsync(output,81920,stop);
+                        proc.WaitForExit();
+                        if(proc.ExitCode==0 && output.Length>0) return target+".mp3";
+                    } finally {
+                        if(!proc.HasExited) try{proc.Kill();}catch(InvalidOperationException){}
+                    }
+                }
+                File.Delete(target+".mp3");
+            }
+            stop.ThrowIfCancellationRequested();
+            File.Copy(source,target+ext);
+            return target+ext;
+        }
+        static void Clean(string dir) {
+            if(dir==null)return;
+            try {Directory.Delete(dir,true);} catch(IOException){} catch(UnauthorizedAccessException){}
+        }
         static void Send(object message) {
             lock(gate) { Console.WriteLine(Json().Serialize(message));Console.Out.Flush(); }
         }
@@ -138,17 +172,36 @@ namespace Origin {
                 if(installed==null || !ids.SequenceEqual(installedIds)) throw new IOException("Сначала установите выбранные файлы.");
                 var batchFiles=installed;
                 bool submitted=false;
+                string dir=null;
+                var fileIds=installed.Zip(installedIds,(path,id)=>new {path,id}).ToDictionary(x=>x.path,x=>x.id);
                 try {
-                    await Spotify.Present(batchFiles,new ProgressSink(),c,()=>{ submitted=true; });
+                    await Spotify.Present(batchFiles,new ProgressSink(),c,()=>{ submitted=true; },
+                        async group=>{
+                            dir=Path.Combine(Path.GetTempPath(),"OriginBatch-"+Guid.NewGuid().ToString("N"));
+                            Directory.CreateDirectory(dir);
+                            var prepared=new List<string>();
+                            for(int i=0;i<group.Length;i+=3) {
+                                var tasks=group.Skip(i).Take(3).Select(file=>PrepareFile(file,fileIds[file],dir,c));
+                                prepared.AddRange(await Task.WhenAll(tasks));
+                            }
+                            return prepared.ToArray();
+                        },
+                        (group,added)=>{
+                            // A partial count alone cannot identify individual recordings.
+                            Send(new {kind=added==group.Length?"received":"unconfirmed",ids=group.Select(file=>fileIds[file]).ToArray()});
+                            submitted=false;
+                            Clean(dir);
+                            dir=null;
+                        });
                 } catch {
-                    if(submitted) {
-                        installed=null; installedIds=null;
-                        Send(new {kind="blocked"});
-                    }
+                    installed=null; installedIds=null;
+                    Send(new {kind="reset_files"});
+                    if(submitted) Send(new {kind="blocked"});
+                    else Clean(dir);
                     throw;
                 }
                 installed=null; installedIds=null;
-                Send(new {kind="received",ids=ids});return;
+                return;
             default: throw new IOException("Неизвестная команда.");
             }
         }

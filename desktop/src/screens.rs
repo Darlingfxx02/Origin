@@ -254,9 +254,27 @@ impl App {
                 false,
                 SUB,
             );
+            let recovered = self.queue.recovered > 0;
+            if recovered {
+                let info = format!(
+                    "Найдено в Spotify — {}. Не подтверждено — {}.",
+                    self.queue.recovered, self.queue.unresolved
+                );
+                txt(ui, x, y + 112., w, &info, 15., true, FG);
+                txt(
+                    ui,
+                    x,
+                    y + 142.,
+                    w,
+                    &self.queue.review_names,
+                    14.,
+                    false,
+                    SUB,
+                );
+            }
             if self.art.btn(
                 ui,
-                boxat(x, y + 103., 250., 42.),
+                boxat(x, y + if recovered { 178. } else { 103. }, 265., 42.),
                 "CheckCircle",
                 "Я проверил последнюю партию",
                 Primary,
@@ -400,6 +418,17 @@ impl App {
                         true,
                         LIME,
                     );
+                } else if self.queue.unconfirmed.contains(&ix) {
+                    txt(
+                        ui,
+                        right - 170.,
+                        cy,
+                        168.,
+                        "Проверьте в Spotify",
+                        13.,
+                        true,
+                        RED,
+                    )
                 } else if self.queue.installed {
                     txt(ui, right - 160., cy, 150., "На устройстве", 13., true, LIME)
                 } else if self.queue.can_edit()

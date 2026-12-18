@@ -13,6 +13,7 @@ final class ImportState: ObservableObject {
     @Published var cleanup = false
     @Published var checked = Set<String>()
     @Published var received = Set<String>()
+    private(set) var unconfirmed = Set<String>()
     @Published var removed = Set<String>()
     @Published var account = ""
     @Published var confirmRemoval = false
@@ -48,6 +49,7 @@ final class ImportState: ObservableObject {
         checked = []
         removed = []
         received = []
+        unconfirmed = []
         matches = []
         tracks = []
         complete = 0
@@ -181,10 +183,41 @@ final class ImportState: ObservableObject {
                 "Из Яндекс Музыки · \(tracks.count) треков. Проверьте версии и аккаунт Spotify. Импортируйте только записи, на которые у вас есть права."
         }catch {status=error.localizedDescription}
     }
-    func resolve() {
+    // Resolve only the journal for the account which started this queue. Never
+    // retry old files when the selection, the cached copy or the match is ambiguous.
+    func recoverCachedBatch(_ tracks: [Recording], using driver: SpotifyDriver) async throws -> [Recording] {
+        let byHash = Dictionary(uniqueKeysWithValues: tracks.map { ($0.oid,$0) })
+        let group = ledger.uncertain.compactMap { byHash[$0] }
+        guard !group.isEmpty, group.count == ledger.uncertain.count, group.count <= BatchPlan.limit else { return [] }
+        let fm = FileManager.default
+        let root = try fm.url(for:.cachesDirectory,in:.userDomainMask,appropriateFor:nil,create:false)
+            .appendingPathComponent("app.origin.spotifyimport/Batches",isDirectory:true)
+        for folder in try fm.contentsOfDirectory(at:root,includingPropertiesForKeys:nil) where folder.lastPathComponent.hasPrefix("Origin-") {
+            guard folder.resolvingSymlinksInPath().path == folder.path,
+                  let files = try? fm.contentsOfDirectory(at:folder,includingPropertiesForKeys:nil,options:.skipsHiddenFiles),
+                  files.count == group.count else { continue }
+            let selected = group.compactMap { t in
+                files.first { file in
+                    guard file.deletingPathExtension().lastPathComponent.hasSuffix("[\(t.id)]"),
+                          file.resolvingSymlinksInPath().path == file.path,
+                          let size = try? file.resourceValues(forKeys:[.fileSizeKey]).fileSize,
+                          size <= 160 * 1024 * 1024 else { return false }
+                    if let hash = ledger.preparedHashes?[t.oid] { return (try? Checkpoint.digest(file)) == hash }
+                    guard size == t.bytes, let blob = try? Data(contentsOf:file,options:.mappedIfSafe) else { return false }
+                    return (try? t.verify(blob)) == file.pathExtension
+                }
+            }
+            guard selected.count == group.count else { continue }
+            let hits = try await driver.visibleMatches(selected)
+            return group.indices.filter { hits.contains($0) }.map { group[$0] }
+        }
+        return []
+    }
+
+    func resolve(_ confirmed: [Recording] = []) {
         do {
             var verified = ledger
-            verified.uncertain = []
+            verified.accepted(confirmed:Set(confirmed.map(\.oid)))
             try persist(verified)
             try reset(identity: nil)
             status = "Повторите сверку или вставьте код. Выберите только отсутствующие в Spotify треки."
@@ -269,19 +302,29 @@ final class ImportState: ObservableObject {
                         try await driver.discardPreview(group.count)
                         lastTotal = before
                     } else {
-                        status = "Ждём изменения счётчика в Spotify и окончания обработки…"
-                        try await driver.send(group.count, previous: before) {
+                        status = "Отправляем в Spotify…"
+                        let added = try await driver.send(group.count, previous: before, progress: { n in
+                            self.status = "Spotify добавил \(n) из \(group.count). Проверяем результат…"
+                        }) {
                             try Task.checkCancellation()
                             var next = self.ledger
                             try next.beforePress(group)
+                            next.preparedHashes = try Dictionary(uniqueKeysWithValues:
+                                zip(group,urls).map { ($0.oid, try Checkpoint.digest($1)) })
                             try self.persist(next)
                         }
+                        var confirmed = Set(group.indices)
+                        if added != group.count {
+                            confirmed = (try? await driver.visibleMatches(urls)) ?? []
+                            if confirmed.count != added { confirmed = [] }
+                        }
                         var next = ledger
-                        next.accepted()
+                        next.accepted(confirmed: Set(confirmed.map { group[$0].oid }))
                         try persist(next)
-                        received.formUnion(group.map(\.id))
-                        complete += group.count
-                        lastTotal = before + group.count
+                        received.formUnion(confirmed.map { group[$0].id })
+                        unconfirmed.formUnion(group.indices.filter { !confirmed.contains($0) }.map { group[$0].id })
+                        complete += confirmed.count
+                        lastTotal = before + added
                     }
                 }
                 if test {

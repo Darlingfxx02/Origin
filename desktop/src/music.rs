@@ -21,6 +21,7 @@ pub struct Song {
 pub struct Track {
     pub id: String,
     pub oid: String,
+    pub cover: String,
     pub title: String,
     pub artist: String,
     pub album: String,

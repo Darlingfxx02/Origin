@@ -72,6 +72,7 @@ mod platform {
                 drop(file);
                 Command::new(&exe)
                     .current_dir(&dir)
+                    .env("ORIGIN_FILTER", std::env::current_exe()?)
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null())

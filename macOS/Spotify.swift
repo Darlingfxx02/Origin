@@ -1,5 +1,61 @@
 import AppKit
 import ApplicationServices
+import AVFoundation
+
+// Three idle observations confirm a full batch. A partial count must stop
+// changing for 30 seconds before another file picker is allowed to open.
+struct ImportProgress {
+    let before, expected: Int
+    private var last: Int?
+    private var since = 0.0
+    private var stable = 0
+    init(previous: Int, count: Int) { before = previous; expected = count }
+    mutating func observe(_ total: Int?, busy: Bool, now: Double) throws -> Int? {
+        guard let total, !busy else { stable = 0; last = nil; return nil }
+        let delta = total - before
+        guard delta >= 0, delta <= expected else { throw Problem("Во время отправки изменился список файлов Spotify.") }
+        if total != last { since = now; stable = 0; last = total }
+        stable += 1
+        guard stable >= 3 else { return nil }
+        if delta == expected || delta > 0 && now - since >= 30 { return delta }
+        if delta == 0 && now - since >= 90 { throw Problem("Spotify не добавил ни одного файла. Проверьте раздел «Добавленные файлы».") }
+        return nil
+    }
+}
+
+// Spotify may show an ID3 title (different from the catalog) or the filename.
+// Only accept an unambiguous title + duration from one visible track row.
+struct ImportLabel {
+    let title: String
+    let seconds: Int
+
+    static func read(_ file: URL) async throws -> Self {
+        let asset = AVURLAsset(url: file)
+        let duration = try await asset.load(.duration).seconds
+        guard duration.isFinite, (0...86400).contains(duration) else { throw Problem("Неизвестная длительность") }
+        let fields = try await asset.load(.commonMetadata)
+        let name = AVMetadataItem.metadataItems(from: fields, filteredByIdentifier: .commonIdentifierTitle).first
+        let title = try await name?.load(.stringValue)
+        return Self(title: normalized(title ?? file.deletingPathExtension().lastPathComponent), seconds: Int(duration))
+    }
+    func matches(_ row: [String]) -> Bool {
+        guard !title.isEmpty, row.contains(title) else { return false }
+        return row.contains { text in
+            let parts = text.split(separator: ":")
+            guard parts.count == 2, let m = Int(parts[0]), let s = Int(parts[1]),
+                  (0...1440).contains(m), (0...59).contains(s) else { return false }
+            return abs(60*m + s - seconds) <= 1
+        }
+    }
+    static func confirmed(_ labels: [Self], rows: [[String]]) -> Set<Int> {
+        var ids = Set<Int>()
+        for row in rows {
+            let hits = labels.indices.filter { labels[$0].matches(row) }
+            if hits.count == 1 { ids.insert(hits[0]) }
+        }
+        return ids
+    }
+}
 
 func normalized(_ text: String) -> String {
     text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
@@ -326,26 +382,51 @@ final class SpotifyDriver {
         }
     }
 
-    func send(_ count: Int, previous: Int, checkpoint: () async throws -> Void) async throws {
+    func visibleMatches(_ files: [URL]) async throws -> Set<Int> {
+        var labels = [ImportLabel]()
+        for file in files { labels.append(try await ImportLabel.read(file)) }
+        try ready()
+        guard let w = window, page(w), panel() == nil, w.button(importButtons) != nil else { return [] }
+        var rows = [[String]]()
+        _ = w.walk(skipRows: true) { item in
+            if item.role == "AXRow" {
+                var cells = [String]()
+                _ = item.walk(limit: 75) { cell in
+                    if cell.role == "AXStaticText" { cells.append(cell.text) }
+                    return false
+                }
+                if !cells.isEmpty { rows.append(cells) }
+            }
+            return false
+        }
+        return ImportLabel.confirmed(labels, rows: rows)
+    }
+
+    func send(_ count: Int, previous: Int, progress: (Int) -> Void = { _ in },
+              checkpoint: () async throws -> Void) async throws -> Int {
         let button = try await review(count)
         try await checkpoint()
         try ready()
         try button.press()
-        var settled = 0
-        let _: Bool = try await wait("Spotify не подтвердил новую партию. Сверьте «Добавленные файлы» перед продолжением.",
-                                      seconds: 1200, interval: 2000) {
-            guard let w = self.window, self.page(w), w.button(self.importButtons) != nil else { return nil }
-            let texts = w.labels()
+        var tracker = ImportProgress(previous: previous, count: count)
+        var reported: Int?
+        return try await wait("Spotify не подтвердил новую партию. Сверьте «Добавленные файлы» перед продолжением.",
+                              seconds: 1200, interval: 2000) {
+            let time = ProcessInfo.processInfo.systemUptime
+            guard let w = self.window, self.page(w), w.button(self.importButtons) != nil else {
+                return try tracker.observe(nil, busy:true, now:time)
+            }
+            let texts = w.labels(skipRows: true)
             if texts.contains(where: { $0.range(of: #"не удалось импортировать|ошибка импорта|сбой импорта|не удалось загрузить|import failed|upload failed|couldn.t import"#, options: [.regularExpression,.caseInsensitive]) != nil }) {
                 throw Problem("Spotify сообщил об ошибке. Проверьте последнюю партию.")
             }
-            guard let now = SpotifyUI.total(texts), now == previous + count else {
-                settled = 0
-                return nil
-            }
             let busy = texts.contains { $0.range(of: #"загружается|идёт загрузка|идет загрузка|обрабатывается|обработка|processing|uploading"#, options: [.regularExpression,.caseInsensitive]) != nil }
-            settled = busy ? 0 : settled + 1
-            return settled >= 3 ? true : nil
+            let total = SpotifyUI.total(texts)
+            if let total, total != reported, (0...count).contains(total - previous) {
+                reported = total
+                progress(total - previous)
+            }
+            return try tracker.observe(total, busy:busy, now:time)
         }
     }
 }

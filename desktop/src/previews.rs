@@ -186,3 +186,65 @@ fn migrate_exact_and_ambiguous() {
     assert!(row.known);
     assert_eq!(row.pick, Pick::Skip);
 }
+
+#[test]
+fn incomplete_batch_cannot_remove_likes_or_automatically_resend() {
+    let mut q = Queue {
+        tracks: (0..11).collect(),
+        cleanup: true,
+        ..Default::default()
+    };
+    q.skipped.extend(0..9);
+    q.unconfirmed.insert(9);
+    q.previous.insert(9, "X".repeat(22));
+    q.checked.insert(9);
+    assert_eq!(q.pending().collect::<Vec<_>>(), vec![10]);
+    q.received.insert(10);
+    assert!(q.finished());
+    assert!(q.removal().is_empty());
+    assert!(q.pending().next().is_none());
+}
+#[test]
+#[ignore = "check CDN artwork only when requested"]
+fn remote_queue_art() {
+    let dir = std::env::var("ORIGIN_TEST_ART").unwrap();
+    let mut h = Harness::builder()
+        .with_size(vec2(1120., 760.))
+        .wgpu()
+        .build_state(
+            |ctx, app: &mut Option<App>| {
+                if let Some(app) = app {
+                    app.draw(ctx)
+                } else {
+                    let mut a = App::new(ctx, Bridge::offline());
+                    a.page = Page::Queue;
+                    a.queue.tracks = a
+                        .library
+                        .rows
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, r)| !r.cover.is_empty())
+                        .skip(140)
+                        .take(11)
+                        .map(|(i, _)| i)
+                        .collect();
+                    a.queue
+                        .skipped
+                        .extend(a.queue.tracks.iter().take(9).copied());
+                    a.queue.unconfirmed.insert(a.queue.tracks[9]);
+                    a.queue.received.insert(a.queue.tracks[10]);
+                    *app = Some(a);
+                    ctx.request_repaint()
+                }
+            },
+            None,
+        );
+    for _ in 0..50 {
+        h.run_steps(1);
+        std::thread::sleep(std::time::Duration::from_millis(70))
+    }
+    h.render()
+        .unwrap()
+        .save(format!("{dir}/remote.png"))
+        .unwrap();
+}

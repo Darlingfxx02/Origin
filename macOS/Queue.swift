@@ -95,15 +95,22 @@ struct BatchPlan {
 struct Checkpoint: Codable {
     var submitted: [String] = []
     var uncertain: [String] = []
+    // Pre-0.5.2 journals have only the original git blob hashes.
+    var preparedHashes: [String:String]?
+    static func digest(_ url: URL) throws -> String {
+        SHA256.hash(data: try Data(contentsOf: url, options: .mappedIfSafe))
+            .map {String(format:"%02x",$0)}.joined()
+    }
     mutating func beforePress(_ group: [Recording]) throws {
         guard uncertain.isEmpty, group.allSatisfy({ !submitted.contains($0.oid) }) else {
             throw Problem("Эта партия уже передавалась. Сначала сверьте «Добавленные файлы».")
         }
         uncertain = group.map(\.oid)
     }
-    mutating func accepted() {
-        submitted += uncertain
+    mutating func accepted(confirmed: Set<String>? = nil) {
+        submitted += uncertain.filter { confirmed?.contains($0) ?? true }
         uncertain = []
+        preparedHashes = nil
     }
 }
 
@@ -123,6 +130,33 @@ final class Fetcher: NSObject, URLSessionTaskDelegate {
         completionHandler(nil)
     }
 
+    // The filter only reads a verified blob through stdin. Keep an unmodified
+    // download available on unsupported formats or if preparation fails.
+    static func prepared(_ file: URL, track: Recording, executable: URL) throws -> URL {
+        let ext = file.pathExtension
+        guard ["mp3","m4a","aac"].contains(ext) else { return file }
+        let task = Process(), pipe = Pipe()
+        let input = try FileHandle(forReadingFrom: file)
+        defer { try? input.close() }
+        task.executableURL = executable
+        task.arguments = ["--prepare-import",track.id]
+        task.standardInput = input
+        task.standardOutput = pipe
+        task.standardError = FileHandle.nullDevice
+        try task.run()
+        let bytes = pipe.fileHandleForReading.readDataToEndOfFile()
+        task.waitUntilExit()
+        guard task.terminationStatus == 0, bytes.starts(with:"ID3".utf8) else { return file }
+        let copy = file.deletingPathExtension().appendingPathExtension("mp3")
+        if file == copy {
+            try bytes.write(to: copy, options: .atomic)
+        } else {
+            try bytes.write(to: copy, options: .withoutOverwriting)
+            try FileManager.default.removeItem(at:file)
+        }
+        return copy
+    }
+
     func receive(_ track: Recording, in folder: URL) async throws -> URL {
         let source = try track.source
         let (file, response) = try await session.download(from: source)
@@ -132,7 +166,11 @@ final class Fetcher: NSObject, URLSessionTaskDelegate {
             throw Problem("Файл «\(track.title)» недоступен или изменился.")
         }
         try Task.checkCancellation()
-        return try track.save(Data(contentsOf: file, options: .mappedIfSafe), in: folder)
+        let original = try track.save(Data(contentsOf: file, options: .mappedIfSafe), in: folder)
+        guard Bundle.main.bundleIdentifier == "app.origin.spotifyimport",
+              let exe = Bundle.main.executableURL, exe.lastPathComponent == "Origin",
+              Bundle.main.privateFrameworksURL.map({ FileManager.default.fileExists(atPath: $0.appendingPathComponent("libOriginKit.dylib").path) }) == true else { return original }
+        return try Self.prepared(original,track:track,executable:exe)
     }
     // Keep requests bounded and preserve catalog order regardless of completion order.
     func receiveBatch(_ tracks: [Recording], in folder: URL) async throws -> [URL] {

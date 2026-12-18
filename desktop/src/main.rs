@@ -1,5 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+mod audio;
 mod bridge;
+mod covers;
 mod dialogs;
 mod install;
 mod music;
@@ -19,6 +21,16 @@ fn main() -> eframe::Result<()> {
         if let Err(e) = update::diagnose() {
             eprintln!("{e}");
             std::process::exit(1)
+        }
+        return Ok(());
+    }
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--prepare-import")
+    {
+        if let Err(e) = audio::prepare() {
+            eprintln!("{e}");
+            std::process::exit(1);
         }
         return Ok(());
     }

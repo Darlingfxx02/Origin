@@ -64,7 +64,7 @@ pub fn child(ui: &mut Ui, r: Rect, key: impl std::hash::Hash) -> Ui {
             .layout(Layout::top_down(Align::Min)),
     )
 }
-pub struct Art(HashMap<String, TextureHandle>);
+pub struct Art(HashMap<String, TextureHandle>, crate::covers::Covers);
 #[derive(PartialEq, Clone, Copy)]
 pub enum Kind {
     Primary,
@@ -74,7 +74,7 @@ pub enum Kind {
 }
 pub use Kind::*;
 impl Art {
-    pub fn new(ctx: &Context) -> Self {
+    pub fn new(ctx: &Context, library: &crate::music::Library) -> Self {
         let mut defs = FontDefinitions::default();
         for (name, data) in [
             (
@@ -140,7 +140,7 @@ impl Art {
             "grad".into(),
             ctx.load_texture("grad", grad, TextureOptions::LINEAR),
         );
-        Self(map)
+        Self(map, crate::covers::Covers::new(library))
     }
     pub fn icon(&self, ui: &Ui, name: &str, r: Rect, c: C, radius: u8) {
         if let Some(h) = self.0.get(name) {
@@ -154,6 +154,10 @@ impl Art {
         let rad = (r.width() * 0.10).clamp(5., 12.) as u8;
         if self.0.contains_key(id) {
             self.icon(ui, id, r, C::WHITE, rad)
+        } else if let Some(texture) = self.1.get(ui, id, r) {
+            Image::new((texture.id(), r.size()))
+                .corner_radius(rad)
+                .paint_at(ui, r);
         } else {
             let colors = [
                 (82, 64, 100),

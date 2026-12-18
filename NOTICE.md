@@ -5,6 +5,7 @@
 - Знак Яндекс Музыки взят из [официального набора](https://www.yandex.ru/support/music/ru/content-requirements/visual). Используется [SVG для тёмного фона](https://yastatic.net/s3/doc-binary/src/mediaservices/yandex_music_icon_main.svg).
 - [Inter](https://rsms.me/inter/) распространяется по [SIL Open Font License 1.1](desktop/assets/Inter-LICENSE). В приложении используются статические начертания с латиницей и кириллицей.
 - [Phosphor Icons](https://phosphoricons.com/) распространяются по [лицензии MIT](desktop/assets/Phosphor-LICENSE).
+- Временные файлы для импорта создаются с помощью [Symphonia](https://github.com/pdeljanov/Symphonia) (MPL-2.0), [audio2mp3-core](https://github.com/reynierlabaut/audio2mp3-core) (MIT или Apache-2.0) и [rust-id3](https://codeberg.org/polyfloyd/rust-id3) (MIT).
 - Версии библиотек Rust приведены в [Cargo.lock](desktop/Cargo.lock). Лицензии сторонних компонентов сохраняют силу.
 
 Для собственного кода Origin отдельная лицензия пока не выбрана.

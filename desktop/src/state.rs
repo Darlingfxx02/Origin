@@ -83,20 +83,30 @@ pub struct Queue {
     pub cleanup: bool,
     pub received: HashSet<usize>,
     pub skipped: HashSet<usize>,
+    pub unconfirmed: HashSet<usize>,
+    pub recovered: usize,
+    pub unresolved: usize,
+    pub review_names: String,
     pub removed: HashSet<String>,
     pub installed: bool,
     pub blocked: bool,
 }
 impl Queue {
+    pub fn pending(&self) -> impl Iterator<Item = usize> + '_ {
+        self.tracks.iter().copied().filter(|i| {
+            !self.received.contains(i) && !self.skipped.contains(i) && !self.unconfirmed.contains(i)
+        })
+    }
     pub fn finished(&self) -> bool {
-        !self.tracks.is_empty()
-            && self
-                .tracks
-                .iter()
-                .all(|i| self.received.contains(i) || self.skipped.contains(i))
+        !self.tracks.is_empty() && self.pending().next().is_none()
     }
     pub fn can_edit(&self) -> bool {
-        !self.blocked && self.removed.is_empty() && self.received.is_empty() && !self.installed
+        !self.blocked
+            && self.removed.is_empty()
+            && self.received.is_empty()
+            && self.skipped.is_empty()
+            && self.unconfirmed.is_empty()
+            && !self.installed
     }
     pub fn eligible(&self, i: usize) -> bool {
         self.cleanup
@@ -167,6 +177,7 @@ impl App {
         let featured="78121932 25168291 45239755 83950837 118841489 48592437 93556490 40498606 69125202 27317251 44121115 148716967 119923185".split_whitespace().filter_map(|id|library.ids.get(id).copied()).collect();
         Self {
             updates: Default::default(),
+            art: crate::theme::Art::new(ctx, &library),
             library,
             bridge,
             page: Page::Catalog,
@@ -195,7 +206,6 @@ impl App {
             close: false,
             featured,
             shelf: 0,
-            art: crate::theme::Art::new(ctx),
             transfer_login: false,
         }
     }
@@ -383,9 +393,8 @@ impl App {
                 }
                 let keys: Vec<_> = self
                     .queue
-                    .tracks
-                    .iter()
-                    .map(|&i| &self.library.rows[i].id)
+                    .pending()
+                    .map(|i| &self.library.rows[i].id)
                     .collect();
                 let cmd = if !cloud {
                     "import"
@@ -558,20 +567,41 @@ impl App {
                     }
                     self.status = format!("Spotify · обработано {}", self.count);
                 }
-                "blocked" => self.queue.blocked = true,
-                "resolved" => {
-                    self.queue = Queue::default();
-                    self.status = "Создайте очередь только из недостающих треков.".into()
+                "blocked" => {
+                    self.queue.blocked = true;
+                    self.queue.recovered = event["found"].as_u64().unwrap_or_default() as usize;
+                    self.queue.unresolved =
+                        event["remaining"].as_u64().unwrap_or_default() as usize;
+                    self.queue.review_names = text(&event, "text");
                 }
+                "resolved" => {
+                    let matched = ids(&mut event);
+                    if !matched.is_empty() && matched.len() == self.queue.recovered {
+                        self.queue.skipped.extend(
+                            matched
+                                .iter()
+                                .filter_map(|id| self.library.ids.get(id).copied()),
+                        );
+                        self.queue.blocked = false;
+                        self.status =
+                            "Совпадения помечены. Проверьте очередь перед продолжением.".into();
+                    } else {
+                        self.queue = Queue::default();
+                        self.status = "Создайте очередь только из недостающих треков.".into()
+                    }
+                }
+                "reset_files" => self.queue.installed = false,
                 "installed" => {
                     self.queue.installed = true;
                     self.status = "Файлы сохранены в «Музыка / Origin».".into()
                 }
-                "skipped" | "received" => {
+                "skipped" | "received" | "unconfirmed" => {
                     for id in ids(&mut event) {
                         if let Some(i) = self.library.ids.get(&id) {
                             if kind == "received" {
                                 self.queue.received.insert(*i);
+                            } else if kind == "unconfirmed" {
+                                self.queue.unconfirmed.insert(*i);
                             } else {
                                 self.queue.skipped.insert(*i);
                             }
@@ -607,9 +637,10 @@ impl App {
                         }
                         "import" | "cloud" | "auto" if self.queue.finished() => {
                             self.status = format!(
-                                "Передано · {}. Ранее отправлено · {}.",
+                                "Передано · {}. Ранее отправлено · {}. Проверить · {}.",
                                 self.queue.received.len(),
-                                self.queue.skipped.len()
+                                self.queue.skipped.len(),
+                                self.queue.unconfirmed.len()
                             )
                         }
                         "detect" | "access" | "forget" => self.status.clear(),
