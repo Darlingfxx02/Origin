@@ -29,7 +29,7 @@ rustup target add x86_64-pc-windows-msvc
 
 Скрипт компилирует системный модуль через csc.exe, встраивает его в Rust-бинарник и создаёт `desktop\dist\Origin-Windows.exe`. Мастер `desktop\dist\Origin-Setup.exe` использует NSIS Modern UI 2 и устанавливает Origin в папку текущего пользователя. При запуске Origin извлекает модуль во временную папку, общается с ним через стандартные потоки и удаляет папку при завершении.
 
-Для релиза 0.5.6 модуль C# собран на Windows, а сам исполняемый файл — через LLVM-MinGW с целью `x86_64-pc-windows-gnullvm`. Для повторения этой сборки скопируйте собранный `OriginKit.exe` в `desktop/generated` на машине сборки. Добавьте `bin` из LLVM-MinGW в PATH и выполните
+Для релиза 0.5.7 модуль C# собран на Windows, а сам исполняемый файл — через LLVM-MinGW с целью `x86_64-pc-windows-gnullvm`. Для повторения этой сборки скопируйте собранный `OriginKit.exe` в `desktop/generated` на машине сборки. Добавьте `bin` из LLVM-MinGW в PATH и выполните
 
 ```sh
 rustup target add x86_64-pc-windows-gnullvm
@@ -40,7 +40,7 @@ export AR_x86_64_pc_windows_gnullvm=llvm-ar
 cargo build --manifest-path desktop/Cargo.toml --release --locked --target x86_64-pc-windows-gnullvm
 mkdir -p desktop/dist
 cp desktop/target/x86_64-pc-windows-gnullvm/release/Origin.exe desktop/dist/Origin-Windows.exe
-makensis -DVERSION=0.5.6 desktop/installer/Origin.nsi
+makensis -DVERSION=0.5.7 desktop/installer/Origin.nsi
 ```
 
 ## Проверки
@@ -76,7 +76,7 @@ ORIGIN_TEST_FULL_CATALOG=1 desktop/generated/check-pipeline
 
 ```sh
 (cd desktop/dist && shasum -a 256 Origin-Mac.dmg Origin-Setup.exe Origin-Mac.zip Origin-Windows.exe > SHA256SUMS)
-swift desktop/platform/sign-release.swift 0.5.6 desktop/dist
+swift desktop/platform/sign-release.swift 0.5.7 desktop/dist
 ```
 
 Для следующего выпуска подставьте его версию. Скрипт использует закрытый ключ из Связки ключей macOS. При смене ключа ранее установленные клиенты не смогут проверить выпуск. Для независимого форка смените адрес репозитория в `update.rs` и создайте отдельную пару ключей в своей среде с помощью `--init` до первой сборки форка.

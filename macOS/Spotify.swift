@@ -127,6 +127,15 @@ struct CloudSnapshot {
     // An error may still be in the Imported table while Spotify moves it.
     private(set) var importedFailures = 0
     var successfulCount: Int { count - importedFailures }
+    // While retrying a device-only file Spotify can show both the old error
+    // and the new upload in Imported. A local error outside that table must
+    // never excuse an unrelated change to the library.
+    func transferCount(in allowed: ClosedRange<Int>) throws -> Int {
+        guard allowed.contains(successfulCount) else {
+            throw Problem("Во время отправки изменился список файлов Spotify.")
+        }
+        return successfulCount
+    }
     var completed = [[String]]()
     var processing = [[String]]()
     var failed = [[String]]()
@@ -478,8 +487,16 @@ final class SpotifyDriver {
         return (main, grid, n - 1)
     }
 
-    private func fileCount(_ w: Node, labels: [String]) -> Int? {
+    private func fileCount(_ w: Node, labels: [String], allowed: ClosedRange<Int>? = nil) throws -> Int? {
         guard let (_,_,count) = cloudTable(w), SpotifyUI.total(labels, emptyTable: count == 0) != nil else { return nil }
+        // Avoid walking the table for each poll of the import button. If
+        // the count overshoots, re-read the table and account for error rows.
+        if let allowed, count > allowed.upperBound {
+            return try snapshot().transferCount(in: allowed)
+        }
+        if let allowed, !allowed.contains(count) {
+            throw Problem("Во время отправки изменился список файлов Spotify.")
+        }
         return count
     }
 
@@ -531,7 +548,7 @@ final class SpotifyDriver {
             guard let w = self.window, self.page(w), w.button(self.importButtons) != nil else {
                 return baseline.observe(nil, now: now)
             }
-            return baseline.observe(self.fileCount(w, labels: w.labels(skipRows: true)), now: now)
+            return baseline.observe(try self.fileCount(w, labels: w.labels(skipRows: true)), now: now)
         }
     }
 
@@ -544,7 +561,7 @@ final class SpotifyDriver {
               SpotifyUI.selectionIsExact(files, files), panel() == nil, let w = window, page(w),
               let start = w.button(importButtons) else { throw Problem("Проверьте раздел «Добавленные файлы» в Spotify.") }
         let labels = w.labels(skipRows: true)
-        guard SpotifyUI.canContinue(labels), let total = fileCount(w, labels: labels), allowedTotals.contains(total) else {
+        guard SpotifyUI.canContinue(labels), try fileCount(w, labels: labels, allowed: allowedTotals) != nil else {
             throw Problem("Список файлов Spotify изменился во время подготовки. Проверьте его перед импортом.")
         }
         try start.press()
@@ -659,8 +676,7 @@ final class SpotifyDriver {
             guard let w = self.window, self.panel() == nil, self.page(w),
                   w.button(self.selectButtons) == nil, w.button(self.importButtons) != nil else { return nil }
             let texts = w.labels(skipRows: true)
-            guard SpotifyUI.canContinue(texts), let total = self.fileCount(w, labels: texts) else { return nil }
-            if let allowedTotals, !allowedTotals.contains(total) { throw Problem("Во время отправки изменился список файлов Spotify.") }
+            guard SpotifyUI.canContinue(texts), try self.fileCount(w, labels: texts, allowed: allowedTotals) != nil else { return nil }
             return true
         }
     }

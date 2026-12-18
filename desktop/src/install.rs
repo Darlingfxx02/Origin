@@ -75,6 +75,64 @@ mod mac {
         }
         Version::parse(&field(bundle, "CFBundleShortVersionString")?).map_err(|_| FAILURE)
     }
+    fn requirement(bundle: &Path) -> Result<String> {
+        let out = Command::new("/usr/bin/codesign")
+            .args(["-d", "-r-"])
+            .arg(bundle)
+            .output()
+            .map_err(|_| FAILURE)?;
+        if !out.status.success() {
+            return Err(FAILURE);
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .find_map(|s| s.trim_start_matches("# ").strip_prefix("designated => "))
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .ok_or(FAILURE)
+    }
+
+    fn preserve_identity(installed: &Path, next: &Path) -> Result<()> {
+        let old = requirement(installed)?;
+        // Ad-hoc builds before 0.5.6 have only a per-build hash to replace.
+        if old.starts_with("cdhash ") {
+            return Ok(());
+        }
+        if old != requirement(next)?
+            || !Command::new("/usr/bin/codesign")
+                .args(["--verify", "--strict"])
+                .arg(format!("-R={old}"))
+                .arg(next)
+                .status()
+                .is_ok_and(|s| s.success())
+        {
+            return Err("Подпись обновления Origin изменилась. Установленная версия сохранена.");
+        }
+        Ok(())
+    }
+    #[test]
+    #[ignore = "requires a certificate-signed previous.app"]
+    fn packaged_rejects_lost_identity() {
+        let fixtures = std::env::var_os("ORIGIN_TEST_BUNDLES").unwrap();
+        let current = Path::new(&fixtures).join("previous.app");
+        let tmp = tempfile::tempdir().unwrap();
+        let copy = tmp.path().join("Origin.app");
+        assert!(Command::new("/usr/bin/ditto")
+            .arg(&current)
+            .arg(&copy)
+            .status()
+            .unwrap()
+            .success());
+        preserve_identity(&current, &copy).unwrap();
+        assert!(Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-", "--timestamp=none"])
+            .arg(&copy)
+            .status()
+            .unwrap()
+            .success());
+        validate(&copy).unwrap();
+        assert!(preserve_identity(&current, &copy).is_err());
+    }
     // renamex_np(RENAME_SWAP) exchanges two names atomically on macOS.
     fn swap(a: &Path, b: &Path) -> Result<()> {
         extern "C" {
@@ -122,6 +180,7 @@ mod mac {
             if validate(to)? >= *version {
                 return Err(BUSY);
             }
+            preserve_identity(to, &new)?;
             swap(&new, to)?;
         } else {
             fs::rename(&new, to).map_err(|_| ACCESS)?;

@@ -2522,7 +2522,7 @@ dependencies = [
 
 [[package]]
 name = "origin-desktop"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "audio2mp3-core",
  "base64 0.22.1",

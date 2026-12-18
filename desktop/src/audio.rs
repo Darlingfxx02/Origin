@@ -25,7 +25,12 @@ fn mp3_from_aac(input: Vec<u8>) -> Result<(Vec<u8>, Tag)> {
             &Default::default(),
         )?
         .format;
-    let track = format.default_track().ok_or("no track")?;
+    // Files with an MP4 container sometimes put the video stream first.
+    let track = format
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.codec == symphonia::core::codecs::CODEC_TYPE_AAC)
+        .ok_or("no AAC track")?;
     let id = track.id;
     let mut decoder =
         symphonia::default::get_codecs().make(&track.codec_params, &Default::default())?;
@@ -94,6 +99,20 @@ fn mp3_from_aac(input: Vec<u8>) -> Result<(Vec<u8>, Tag)> {
     Ok((encoded, tag))
 }
 
+// Some ID3 frames have an inverted byte order marker. Only repair them if
+// swapping the UTF-16 units recovers the actual catalog text.
+fn repair_byte_order(field: Option<&str>, expected: &str) -> Option<String> {
+    let value = field?;
+    let expected = expected.trim();
+    if expected.chars().count() < 2 || value == expected || value.is_ascii() {
+        return None;
+    }
+    let units: Vec<_> = value.encode_utf16().map(u16::swap_bytes).collect();
+    let decoded = String::from_utf16(&units).ok()?;
+    let tail = decoded.strip_prefix(expected)?;
+    (tail.is_empty() || tail.starts_with(" (") || tail.starts_with(" [")).then_some(decoded)
+}
+
 fn enrich(
     track: &Track,
     audio: Vec<u8>,
@@ -101,6 +120,18 @@ fn enrich(
     fetch: impl FnOnce() -> Option<Vec<u8>>,
 ) -> Result<Vec<u8>> {
     let mut changed = false;
+    if let Some(title) = repair_byte_order(tag.title(), &track.title) {
+        tag.set_title(title);
+        changed = true;
+    }
+    if let Some(artist) = repair_byte_order(tag.artist(), &track.artist) {
+        tag.set_artist(artist);
+        changed = true;
+    }
+    if let Some(album) = repair_byte_order(tag.album(), &track.album) {
+        tag.set_album(album);
+        changed = true;
+    }
     if tag.title().unwrap_or("").trim().is_empty() {
         tag.set_title(&track.title);
         changed = true;
@@ -182,6 +213,21 @@ pub fn prepare() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn inverted_id3_bom_requires_catalog_confirmation() {
+        for (original, expected) in [("Тик так", "Тик так"), ("FAX (Prod. by DJ)", "FAX")]
+        {
+            let units: Vec<_> = original.encode_utf16().map(u16::swap_bytes).collect();
+            let wrong = String::from_utf16(&units).unwrap();
+            assert_eq!(
+                repair_byte_order(Some(&wrong), expected).as_deref(),
+                Some(original)
+            );
+            assert_eq!(repair_byte_order(Some(&wrong), "Другой трек"), None);
+            assert_eq!(repair_byte_order(Some(original), expected), None);
+        }
+        assert_eq!(repair_byte_order(Some("音乐"), "Music"), None);
+    }
     #[test]
     fn only_fills_missing_fields() {
         let t = Track {

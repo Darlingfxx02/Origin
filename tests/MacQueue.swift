@@ -88,6 +88,19 @@ struct Tests {
         precondition(SpotifyUI.total(["12 of 100 import hours used"], emptyTable: true) == 0)
         precondition(SpotifyUI.total(["1 item", "0 of 100 import hours used"], emptyTable: true) == 1)
         precondition(SpotifyUI.total(["13 объектов"] + empty, emptyTable: true) == 13)
+        // A retry can temporarily put a second copy of each old error into
+        // Imported. Local failures are included in Spotify's summary only.
+        var retrying = CloudSnapshot(count: 53)
+        for i in 1...4 {
+            retrying.add(["Track \(i)", "Ошибка импорта. • Повтори попытку."], imported: true, progress: false)
+            retrying.add(["Track \(i)", "Загружаем…"], imported: true, progress: true)
+        }
+        retrying.add(["Another", "Import failed"], imported: false, progress: false)
+        let adjusted = try retrying.transferCount(in: 29...49)
+        precondition(adjusted == 49 && retrying.processing.count == 4)
+        expectFailure { try retrying.transferCount(in: 29...48) }
+        expectFailure { try retrying.transferCount(in: 50...53) }
+        expectFailure { try CloudSnapshot(count: 53).transferCount(in: 29...49) }
         precondition(SpotifyUI.total(["Импортировать"], emptyTable: true) == nil)
         precondition(SpotifyUI.total(empty + ["Загрузка…"], emptyTable: true) == nil)
         precondition(SpotifyUI.total(empty + ["Failed to load"], emptyTable: true) == nil)
