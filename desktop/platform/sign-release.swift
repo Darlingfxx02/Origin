@@ -51,6 +51,17 @@ let dist=URL(fileURLWithPath:args[2],isDirectory:true)
 guard let app=Bundle(url:dist.appendingPathComponent("Origin.app")),
       app.bundleIdentifier == "app.origin.spotifyimport",
       app.infoDictionary?["CFBundleShortVersionString"] as? String == version else {fail("Unexpected bundle version")}
+let signerFile = "desktop/release-signer.sha1"
+if FileManager.default.fileExists(atPath:signerFile) {
+    let signer = try String(contentsOfFile:signerFile,encoding:.utf8).trimmingCharacters(in:.whitespacesAndNewlines)
+    guard signer.range(of:"^[0-9A-Fa-f]{40}$",options:.regularExpression) != nil else { fail("Invalid signing certificate pin") }
+    let check = Process()
+    check.executableURL = URL(fileURLWithPath:"/usr/bin/codesign")
+    check.arguments = ["--verify","--deep","--strict","-R=certificate leaf = H\"" + signer + "\"","--",app.bundlePath]
+    try check.run()
+    check.waitUntilExit()
+    guard check.terminationStatus == 0 else { fail("The release signer changed") }
+}
 let cargo=try String(contentsOfFile:"desktop/Cargo.toml",encoding:.utf8)
 guard cargo.components(separatedBy:"\n").contains("version = \"\(version)\"") else {fail("Unexpected Rust version")}
 struct Artifact: Codable {

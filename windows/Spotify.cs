@@ -109,7 +109,7 @@ namespace Origin {
             }
         }
         public static async Task Present(string[] files, IProgress<string> progress, CancellationToken stop, Action submitting=null,
-            Func<string[],Task<string[]>> prepare=null,Action<string[],int> settled=null) {
+            Func<string[],Task<string[]>> prepare=null,Action<string[],int> settled=null,Action<string[]> handedOff=null) {
             const string missing = "Откройте «Добавленные файлы» в Spotify. Если в вашем клиенте нет импорта, используйте локальные файлы.";
             var apps=Process.GetProcessesByName("Spotify").Where(p=>p.MainWindowHandle!=IntPtr.Zero).ToArray();
             if(apps.Length!=1) throw new InvalidOperationException(missing);
@@ -168,6 +168,7 @@ namespace Origin {
                 var counter=new ProgressCounter();
                 var clock=Stopwatch.StartNew();
                 int reported=-1;
+                bool announced=false;
                 await Wait(()=>{
                     var state=Labels(window);
                     if (state.Any(t=>Regex.IsMatch(t,"ошибка импорта|не удалось импортировать|import failed|upload failed",RegexOptions.IgnoreCase)))
@@ -176,6 +177,10 @@ namespace Origin {
                     int total=Count(state);
                     int start=pipeline ? initial : before;
                     int size=pipeline ? sent : group.Length;
+                    if(pipeline && ready && !announced) {
+                        announced=true;
+                        if(handedOff!=null) handedOff(originals);
+                    }
                     if(pipeline && sent<files.Length) {
                         if(!ready || total<0) return null;
                         if(total<initial || total>initial+sent) throw new IOException("Список файлов Spotify изменился.");

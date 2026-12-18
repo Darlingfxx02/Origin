@@ -1,4 +1,5 @@
 import CryptoKit
+import Security
 import Foundation
 import JavaScriptCore
 
@@ -81,10 +82,54 @@ private final class NoRedirect: NSObject, URLSessionTaskDelegate {
   }
 }
 
+// Keep only the library reader's renewal credential. Never persist an editor.
+private struct ReaderSession: Codable {
+  let identity: String
+  let refresh: String
+
+  static func item(_ client: String) -> [String:Any] {
+    [kSecClass as String:kSecClassGenericPassword,
+     kSecAttrService as String:"app.origin.spotifyimport.spotify.reader",
+     kSecAttrAccount as String:client, kSecAttrSynchronizable as String:false]
+  }
+  static func read(_ client: String) throws -> Self? {
+    var query = item(client)
+    query[kSecReturnData as String] = true
+    var value: CFTypeRef?
+    let status = SecItemCopyMatching(query as CFDictionary,&value)
+    if status == errSecItemNotFound { return nil }
+    guard status == errSecSuccess, let bytes = value as? Data,
+          let saved = try? JSONDecoder().decode(Self.self,from:bytes),
+          !saved.identity.isEmpty, !saved.refresh.isEmpty
+    else { throw Problem("Не удалось прочитать вход Spotify из Связки ключей.") }
+    return saved
+  }
+  func save(_ client: String) throws {
+    let query = Self.item(client)
+    let values = [kSecValueData as String:try JSONEncoder().encode(self)]
+    var status = SecItemUpdate(query as CFDictionary,values as CFDictionary)
+    if status == errSecItemNotFound {
+      var attributes = query
+      attributes[kSecValueData as String] = values[kSecValueData as String]
+      attributes[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+      attributes[kSecAttrLabel as String] = "Origin · Spotify"
+      status = SecItemAdd(attributes as CFDictionary,nil)
+    }
+    guard status == errSecSuccess else { throw Problem("Не удалось сохранить вход Spotify в Связке ключей.") }
+  }
+  static func clear(_ client: String) throws {
+    let status = SecItemDelete(item(client) as CFDictionary)
+    guard status == errSecSuccess || status == errSecItemNotFound else {
+      throw Problem("Не удалось удалить вход Spotify из Связки ключей.")
+    }
+  }
+}
+
 struct SpotifyAPI {
   typealias Transport = (URLRequest) async throws -> (Data, Int)
   private let token: String
   private let edit: Bool
+  let renewal: String?
   private let send: Transport
 
   static func live(_ request: URLRequest) async throws -> (Data, Int) {
@@ -101,11 +146,40 @@ struct SpotifyAPI {
     }
     return (data, http.statusCode)
   }
-  @MainActor static func signIn(edit: Bool) async throws -> SpotifyAPI {
+  private static func clientID() throws -> String {
     guard let url = Bundle.main.url(forResource: "client", withExtension: "txt") else {
       throw Problem("В этой сборке вход через Spotify недоступен.")
     }
-    let attempt = LoginAttempt(client: try String(contentsOf: url, encoding: .utf8), edit: edit)
+    return try String(contentsOf:url,encoding:.utf8)
+  }
+  static func forget() throws { try ReaderSession.clear(clientID()) }
+
+  @MainActor static func reader(interactive: Bool, expected: String) async throws -> (Self,ListenerProfile)? {
+    let client = try clientID()
+    var saved = try ReaderSession.read(client)
+    var api: Self?
+    if let prior = saved {
+      if !expected.isEmpty && expected != prior.identity { throw Problem("Войдите в тот же аккаунт Spotify.") }
+      api = try await refresh(client:client, token:prior.refresh, send:live)
+      if api == nil {
+        try ReaderSession.clear(client)
+        saved = nil
+      }
+    }
+    if api == nil && interactive { api = try await signIn(edit:false) }
+    guard let api else { return nil }
+    let profile = try await api.profile()
+    let identity = try profile.identity
+    guard (saved == nil || saved?.identity == identity), expected.isEmpty || expected == identity else {
+      throw Problem("Войдите в тот же аккаунт Spotify.")
+    }
+    if let next = api.renewal, next != saved?.refresh {
+      try ReaderSession(identity:identity,refresh:next).save(client)
+    }
+    return (api,profile)
+  }
+  @MainActor static func signIn(edit: Bool) async throws -> SpotifyAPI {
+    let attempt = LoginAttempt(client:try clientID(), edit:edit)
     let (code, redirect) = try await BrowserLogin(attempt).run()
     return try await exchange(attempt, code: code, redirect: redirect, send: live)
   }
@@ -113,27 +187,43 @@ struct SpotifyAPI {
     _ attempt: LoginAttempt, code: String, redirect: String,
     send: @escaping Transport
   ) async throws -> SpotifyAPI {
-    struct Grant: Decodable { let access_token, token_type, scope: String }
-    var request = URLRequest(url: URL(string: "https://accounts.spotify.com/api/token")!)
-    request.httpMethod = "POST"
-    request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
     let fields = [
       "code": code, "redirect_uri": redirect, "grant_type": "authorization_code",
       "client_id": attempt.client, "code_verifier": attempt.verifier,
     ]
+    guard let api = try await grant(fields,edit:attempt.edit,send:send) else {
+      throw Problem("Повторите вход в Spotify.")
+    }
+    return api
+  }
+  static func refresh(client: String, token: String, send: @escaping Transport) async throws -> Self? {
+    try await grant(["client_id":client,"grant_type":"refresh_token","refresh_token":token],
+                    edit:false,send:send)
+  }
+  private static func grant(_ fields:[String:String], edit:Bool, send:@escaping Transport) async throws -> Self? {
+    struct Grant: Decodable { let access_token, token_type: String; let scope, refresh_token: String? }
+    var request = URLRequest(url: URL(string: "https://accounts.spotify.com/api/token")!)
+    request.httpMethod = "POST"
+    request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
     let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_.~"))
     request.httpBody = Data(
       fields.map { k, v in k + "=" + (v.addingPercentEncoding(withAllowedCharacters: allowed) ?? "")
       }
       .joined(separator: "&").utf8)
     let (data, status) = try await send(request)
-    guard status == 200, let grant = try? JSONDecoder().decode(Grant.self, from: data),
-      grant.token_type.lowercased() == "bearer", !grant.access_token.isEmpty,
-      Set(attempt.scope.split(separator: " ")).isSubset(of: Set(grant.scope.split(separator: " ")))
-    else {
+    let old = fields["refresh_token"]
+    if status == 400, old != nil,
+       (try? JSONSerialization.jsonObject(with:data) as? [String:Any])?["error"] as? String == "invalid_grant" { return nil }
+    guard status == 200, let grant = try? JSONDecoder().decode(Grant.self,from:data),
+          grant.token_type.lowercased() == "bearer", !grant.access_token.isEmpty else {
+      throw Problem("Не удалось обновить вход Spotify. Повторите попытку.")
+    }
+    let scopes = Set((grant.scope ?? (old == nil ? "" : "user-library-read")).split(separator:" "))
+    guard scopes.contains("user-library-read"), !edit || scopes.contains("user-library-modify") else {
       throw Problem("Не удалось получить запрошенный доступ Spotify. Повторите вход.")
     }
-    return SpotifyAPI(token: grant.access_token, edit: attempt.edit, send: send)
+    let refresh = grant.refresh_token.flatMap { $0.isEmpty ? nil : $0 } ?? old
+    return SpotifyAPI(token:grant.access_token,edit:edit,renewal:edit || scopes.contains("user-library-modify") ? nil : refresh,send:send)
   }
   private func request(_ path: String, _ query: [URLQueryItem] = [], method: String = "GET")
     async throws -> Data

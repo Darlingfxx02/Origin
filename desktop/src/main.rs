@@ -93,7 +93,7 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             let mut app = state::App::new(&cc.egui_ctx, pipe);
-            app.cmd(serde_json::json!({"cmd":"detect"}), "");
+            app.cmd(serde_json::json!({"cmd":"resume"}), "");
             app.updates.enable();
             Ok(Box::new(app))
         }),

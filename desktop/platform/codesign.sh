@@ -3,6 +3,11 @@
 set -euo pipefail
 target="${1:?missing signing target}"
 identity="${ORIGIN_SIGN_IDENTITY:--}"
+pin="$(dirname "$0")/../release-signer.sha1"
+if [[ -f "$pin" ]]; then
+  identity="$(cat "$pin")"
+  [[ "$identity" =~ ^[0-9a-fA-F]{40}$ ]] || { echo "Invalid release certificate fingerprint" >&2; exit 1; }
+fi
 if [[ "$identity" == - ]]; then
   echo 'Local development build. macOS may request Accessibility access again.' >&2
   codesign --force --sign - --timestamp=none "$target"

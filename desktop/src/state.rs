@@ -81,6 +81,7 @@ pub struct Queue {
     pub previous: HashMap<usize, String>,
     pub checked: HashSet<usize>,
     pub cleanup: bool,
+    pub processing: HashSet<usize>,
     pub received: HashSet<usize>,
     pub skipped: HashSet<usize>,
     pub unconfirmed: HashSet<usize>,
@@ -260,7 +261,7 @@ impl App {
         let identity = &self.session.uid;
         self.cmd(
             json!({"cmd":"login","identity":identity}),
-            "Разрешите чтение лайков в браузере…",
+            "Подключаем Spotify…",
         );
     }
     pub fn read(&mut self, kind: &str) {
@@ -447,10 +448,7 @@ impl App {
                 self.failed = false
             }
             Dialog::Forget => {
-                self.session = Session::default();
-                self.transfer = Transfer::default();
-                self.queue = Queue::default();
-                self.cmd(json!({"cmd":"forget"}), "");
+                self.cmd(json!({"cmd":"forget"}), "Завершаем сеанс…");
             }
             Dialog::Update => {
                 if self.idle() && !self.queue.blocked && self.queue.removed.is_empty() {
@@ -608,9 +606,14 @@ impl App {
                     self.queue.installed = true;
                     self.status = "Файлы сохранены в «Музыка / Origin».".into()
                 }
-                "skipped" | "received" | "unconfirmed" => {
+                "processing" | "skipped" | "received" | "unconfirmed" => {
                     for id in ids(&mut event) {
                         if let Some(i) = self.library.ids.get(&id) {
+                            if kind == "processing" {
+                                self.queue.processing.insert(*i);
+                                continue;
+                            }
+                            self.queue.processing.remove(i);
                             if kind == "received" {
                                 self.queue.received.insert(*i);
                             } else if kind == "unconfirmed" {
@@ -622,6 +625,7 @@ impl App {
                     }
                 }
                 "done" => {
+                    self.queue.processing.clear();
                     let cmd = std::mem::take(&mut self.busy);
                     if self.stopped {
                         self.failed = false;
@@ -639,6 +643,13 @@ impl App {
                         continue;
                     }
                     match cmd.as_str() {
+                        "resume" => self.cmd(json!({"cmd":"detect"}), ""),
+                        "forget" => {
+                            self.session = Session::default();
+                            self.transfer = Transfer::default();
+                            self.queue = Queue::default();
+                            self.status.clear();
+                        }
                         "login" if self.transfer_login => self.compare(),
                         "save" | "remove" | "restore" => {
                             self.queue.checked.clear();
@@ -656,7 +667,7 @@ impl App {
                                 self.queue.unconfirmed.len()
                             )
                         }
-                        "detect" | "access" | "forget" => self.status.clear(),
+                        "detect" | "access" => self.status.clear(),
                         _ => {}
                     }
                 }

@@ -56,6 +56,14 @@ fn desktop_flow() {
 
     let saved = std::mem::take(&mut app!().queue);
     app!().queue.tracks = (0..116).collect();
+    app!().queue.processing = (0..10).collect();
+    app!().busy = "import".into();
+    app!().status = "Готовим файлы для Spotify…".into();
+    shot!("processing");
+    assert!(!app!().queue.finished() && app!().queue.received.is_empty());
+    app!().queue.processing.clear();
+    app!().busy.clear();
+    app!().status.clear();
     app!().queue.blocked = true;
     app!().queue.retry = (0..9).collect();
     app!().queue.recovered = 10;

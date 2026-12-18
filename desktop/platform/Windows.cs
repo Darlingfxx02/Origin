@@ -26,6 +26,36 @@ namespace Origin {
             public string[] ids {get;set;}
             public Query[] queries {get;set;}
         }
+        // A refresh credential is private to the Windows profile and the OAuth client.
+        sealed class SavedReader {
+            public string identity {get;set;}
+            public string token {get;set;}
+            static string PathName {
+                get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                                          "Origin Music","spotify-reader.bin"); }
+            }
+            static byte[] Entropy { get {return Encoding.UTF8.GetBytes("Origin/Spotify/"+MusicLibrary.ClientId());} }
+            internal static SavedReader Read() {
+                if(!File.Exists(PathName)) return null;
+                var bytes=ProtectedData.Unprotect(File.ReadAllBytes(PathName),Entropy,DataProtectionScope.CurrentUser);
+                var data=Json().Deserialize<SavedReader>(Encoding.UTF8.GetString(bytes));
+                if(data==null || String.IsNullOrEmpty(data.token) || String.IsNullOrEmpty(data.identity))
+                    throw new IOException("Повреждены данные входа Spotify.");
+                return data;
+            }
+            internal static void Save(string id,string token) {
+                var data=Encoding.UTF8.GetBytes(Json().Serialize(new SavedReader{identity=id,token=token}));
+                var bytes=ProtectedData.Protect(data,Entropy,DataProtectionScope.CurrentUser);
+                Directory.CreateDirectory(Path.GetDirectoryName(PathName));
+                string tmp=PathName+"."+Guid.NewGuid().ToString("N");
+                try {
+                    File.WriteAllBytes(tmp,bytes);
+                    if(File.Exists(PathName))File.Replace(tmp,PathName,null);
+                    else File.Move(tmp,PathName);
+                } finally { if(File.Exists(tmp))File.Delete(tmp); }
+            }
+            internal static void Clear() { if(File.Exists(PathName))File.Delete(PathName); }
+        }
         static readonly object gate = new object();
         static JavaScriptSerializer Json() {return new JavaScriptSerializer {MaxJsonLength=64*1024*1024};}
         static MusicLibrary reader;
@@ -82,7 +112,7 @@ namespace Origin {
         static async Task Perform(Command q, CancellationToken c) {
             var ids=q.ids??new string[0];
             switch(q.cmd) {
-            case "forget": if(reader!=null) reader.Dispose(); reader=null; readerId=null; return;
+            case "forget": SavedReader.Clear(); if(reader!=null) reader.Dispose(); reader=null; readerId=null; return;
             case "detect":
                 var yandexState=LocalMusic.State(true);
                 var spotifyState=LocalMusic.State(false);
@@ -114,12 +144,20 @@ namespace Origin {
                     await Task.Delay(850,c);
                 }
                 return;
-            case "login":
+            case "resume": case "login":
                 var session=new MusicLibrary();
                 try {
-                    var account=await session.Login(false,c);
+                    var saved=SavedReader.Read();
+                    if(saved!=null && !await session.Refresh(MusicLibrary.ClientId(),saved.token,c)) {
+                        SavedReader.Clear(); saved=null;
+                    }
+                    if(saved==null && q.cmd=="resume") return;
+                    var account=saved==null ? await session.Login(false,c) : await session.Who(c);
                     var id=account.account_id??account.id;
+                    if(saved!=null && saved.identity!=Hash(id)) throw new IOException("Аккаунт Spotify изменился.");
                     if(!String.IsNullOrEmpty(q.identity) && q.identity!=Hash(id)) throw new IOException("Войдите в тот же аккаунт Spotify.");
+                    if(!String.IsNullOrEmpty(session.Renewal) && (saved==null || session.Renewal!=saved.token))
+                        SavedReader.Save(Hash(id),session.Renewal);
                     var likes=await session.Likes((n,total)=>Send(new {kind="progress",text="Spotify · "+n+" из "+total+" лайков"}),c);
                     c.ThrowIfCancellationRequested();
                     if(reader!=null) reader.Dispose();
@@ -197,7 +235,7 @@ namespace Origin {
                             submitted=false;
                             foreach(var folderToClean in pendingDirs) Clean(folderToClean);
                             pendingDirs.Clear();
-                        });
+                        }, group=>Send(new {kind="processing",ids=group.Select(file=>fileIds[file]).ToArray()}));
                 } catch {
                     installed=null; installedIds=null;
                     Send(new {kind="reset_files"});

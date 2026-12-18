@@ -45,6 +45,7 @@ namespace Origin {
         readonly bool nativePlaylist;
         readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = 64 * 1024 * 1024 };
         string access;
+        internal string Renewal { get; private set; }
         bool edit;
         public MusicLibrary(HttpMessageHandler handler = null) {
             nativePlaylist = handler == null;
@@ -134,6 +135,8 @@ namespace Origin {
         }
         internal sealed class Token {
             public string access_token { get; set; }
+            public string refresh_token { get; set; }
+            public string error { get; set; }
             public string scope { get; set; }
             public string token_type { get; set; }
         }
@@ -201,7 +204,7 @@ namespace Origin {
             using (var rng = RandomNumberGenerator.Create()) rng.GetBytes(b);
             return Encode(b);
         }
-        static string ClientId() {
+        internal static string ClientId() {
             using (var reader =
                        new StreamReader(Assembly.GetExecutingAssembly().GetManifestResourceStream("client.txt"))) {
                 var id = reader.ReadToEnd().Trim();
@@ -294,18 +297,30 @@ namespace Origin {
                                                         { "redirect_uri", redirect },
                                                         { "grant_type", "authorization_code" },
                                                         { "code_verifier", verifier } };
+            await Grant(form,write,null,cancel);
+        }
+        internal Task<bool> Refresh(string client,string token,CancellationToken cancel) {
+            var form=new Dictionary<string,string>{{"client_id",client},{"grant_type","refresh_token"},{"refresh_token",token}};
+            return Grant(form,false,token,cancel);
+        }
+        async Task<bool> Grant(Dictionary<string,string> form,bool write,string previous,CancellationToken cancel) {
             using (var res = await http.PostAsync("https://accounts.spotify.com/api/token",
                                                   new FormUrlEncodedContent(form), cancel)) {
-                if (!res.IsSuccessStatusCode)
-                    throw new InvalidDataException("Ошибка входа в Spotify.");
-                var grant = json.Deserialize<Token>(await res.Content.ReadAsStringAsync());
-                var scopes = (grant.scope ?? "").Split(' ');
+                var body=await res.Content.ReadAsStringAsync();
+                if (previous!=null && (int)res.StatusCode==400 &&
+                    json.Deserialize<Token>(body).error=="invalid_grant") return false;
+                if (!res.IsSuccessStatusCode) throw new InvalidDataException("Ошибка входа в Spotify.");
+                var grant = json.Deserialize<Token>(body);
+                var scopes = (grant.scope ?? (previous==null ? "" : "user-library-read")).Split(' ');
                 if (!String.Equals(grant.token_type, "Bearer", StringComparison.OrdinalIgnoreCase) ||
                     String.IsNullOrEmpty(grant.access_token) || !scopes.Contains("user-library-read") ||
                     (write && !scopes.Contains("user-library-modify")))
                     throw new InvalidDataException("Недостаточно прав Spotify.");
                 access = grant.access_token;
                 edit = write;
+                Renewal = write || scopes.Contains("user-library-modify") ? null :
+                    String.IsNullOrEmpty(grant.refresh_token) ? previous : grant.refresh_token;
+                return true;
             }
         }
         static bool ValidId(string s) {

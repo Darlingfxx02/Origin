@@ -17,7 +17,11 @@ private final class FakeSpotify: ImportDriver {
         precondition(allowedTotals.contains(17 + max(uploading.count - 2,0)))
         precondition(uploading.allSatisfy { FileManager.default.fileExists(atPath:$0.path) })
         let folder = files[0].deletingLastPathComponent()
-        precondition(uploading.allSatisfy { $0.deletingLastPathComponent() != folder })
+        let prior = uploading.filter { $0.deletingLastPathComponent() == folder }
+        precondition(prior.count == uploading.count % (BatchPlan.batchesPerFolder * BatchPlan.limit))
+        precondition(Set(prior).isDisjoint(with:files))
+        let visible = try FileManager.default.contentsOfDirectory(at:folder,includingPropertiesForKeys:nil)
+        precondition(Set(visible.map { $0.resolvingSymlinksInPath().path }) == Set((prior + files).map(\.path)))
         preview = files
     }
     func discardPreview(_ count: Int) async throws { fatalError("unexpected discard") }
@@ -64,9 +68,15 @@ private final class FakeSpotify: ImportDriver {
         }
         let journal = base.appendingPathComponent("queue.json")
         let m = ImportState(journal:journal)
+        var processing = [String]()
+        m.didHandOff = { [weak m] ids in
+            precondition(m?.received.isEmpty == true)
+            processing += ids
+        }
         let driver = FakeSpotify(journal)
         driver.failures = [12,16,20,21,22,23,24,25,26,27,28]
         try await m.run(tracks, test:false, driver:driver,root:root,load:load)
+        precondition(processing == tracks.map(\.id))
         precondition(driver.batches == Array(repeating:10,count:11) + [6] && driver.settled == 1)
         precondition(m.received.count == 105 && m.ledger.submitted.count == 105)
         precondition(m.unconfirmed == Set(driver.failures.map { tracks[$0].id }))
@@ -107,12 +117,33 @@ private final class FakeSpotify: ImportDriver {
         try restart.reset(identity:nil)
         precondition(restart.blocked && restart.ledger.uncertain.count == 20 && restart.ledger.submitted.isEmpty)
         let dirs = try fm.contentsOfDirectory(at:root,includingPropertiesForKeys:nil)
-        precondition(dirs.count == 2)
+        precondition(dirs.count == 1)
         for folder in dirs {
             // Foundation enumerates the system temporary directory via /private/var.
             let files = try fm.contentsOfDirectory(at:folder,includingPropertiesForKeys:nil)
                 .map { $0.resolvingSymlinksInPath() }
-            precondition(restart.ledger.verifiedBatch(files,among:tracks)?.count == 10)
+            precondition(files.count == 20)
+            precondition(restart.ledger.verifiedGroups(files.shuffled(),among:tracks).count == 20)
+            precondition(restart.ledger.verifiedGroups(Array(files.dropLast()),among:tracks).count == 10)
+            try Data("changed".utf8).write(to:files[0])
+            precondition(restart.ledger.verifiedGroups(files,among:tracks).count == 10)
+        }
+        // A new directory bounds picker scans on larger runs.
+        let large = base.appendingPathComponent("large.json")
+        let big = ImportState(journal:large), client = FakeSpotify(large)
+        let extra = (116...120).map { Recording(id:"\($0)",title:"demo",artist:"example",storage:"01",oid:"test-\($0)",bytes:12) }
+        try await big.run(tracks+extra,test:false,driver:client,root:root,load:load)
+        precondition(client.batches == Array(repeating:10,count:12)+[1] && big.received.count == 121)
+        if ProcessInfo.processInfo.environment["ORIGIN_TEST_FULL_CATALOG"] == "1" {
+            let catalog = try JSONDecoder().decode(LibraryIndex.self,from:Data(contentsOf:URL(fileURLWithPath:"catalog/replacements.json")))
+            var seen = Set<String>()
+            let library = catalog.rows.filter { seen.insert($0.oid).inserted }
+            let url = base.appendingPathComponent("full.json")
+            let full = ImportState(journal:url), api = FakeSpotify(url)
+            try await full.run(library,test:false,driver:api,root:root,load:load)
+            precondition(full.ledger.submitted == library.map(\.oid) && api.settled == 1)
+            precondition(api.batches == BatchPlan(library).groups.map(\.count))
+            print("Offline full catalog: \(catalog.rows.count) rows, \(library.count) unique, \(api.batches.count) batches OK")
         }
         print("Mac offline: 116 files, 12 handoffs, one final check, 11 exceptions, interrupted recovery OK")
     }

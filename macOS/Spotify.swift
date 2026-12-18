@@ -221,7 +221,6 @@ struct Node {
     func named(_ name: String) -> Node? { walk(skipFileLists: true) { $0.identifier == name } }
     func audioURL() -> URL? { walk(limit: 35) { $0.file != nil }?.file }
     // macOS may add a non-file grouping row (for example "Today") to AXRows.
-    func fileRows() -> [Node] { list("AXRows").filter { $0.audioURL() != nil } }
     func labels(skipRows: Bool = false) -> [String] {
         var result = [String]()
         _ = walk(skipRows: skipRows) { node in
@@ -236,6 +235,8 @@ struct Node {
 }
 
 final class SpotifyDriver {
+    var focusChanged: (@MainActor (Bool) -> Void)?
+    private var lastDirectory: URL?
     private let app: Node
     private let process: NSRunningApplication
     private let importButtons = ["Импортировать", "Import"]
@@ -284,11 +285,17 @@ final class SpotifyDriver {
         }
         return nil
     }
-    private func wait<T>(_ error: String, seconds: Double = 14, interval: UInt64 = 220,
+    private func wait<T>(_ error: String, seconds: Double = 14, interval: UInt64 = 220, foreground: Bool = false,
                          _ condition: () throws -> T?) async throws -> T {
-        let until = ProcessInfo.processInfo.systemUptime + seconds
+        let clock = ProcessInfo.processInfo
+        var until = clock.systemUptime + seconds
         repeat {
             try ready()
+            if foreground {
+                let start = clock.systemUptime
+                try await waitForFocus()
+                until += clock.systemUptime - start
+            }
             if let result = try condition() { return result }
             try await Task.sleep(nanoseconds: interval * 1_000_000)
         } while ProcessInfo.processInfo.systemUptime < until
@@ -335,19 +342,53 @@ final class SpotifyDriver {
         return CFEqual(current.el, sheet.el)
     }
 
-    // The sheet can appear before its XPC service accepts keyboard input. Only
-    // repeat navigation, never Open or Import. Reacquire the service on each try.
+    // During a Spaces transition isActive can be true before the player is
+    // on screen. Check only Spotify window geometry, never window contents.
+    private var onScreen: Bool {
+        guard process.isActive, !process.isHidden else { return false }
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],
+                                                    kCGNullWindowID) as? [[String:Any]] else { return true }
+        return list.contains {
+            guard $0[kCGWindowOwnerPID as String] as? pid_t == pid,
+                  let bounds = $0[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation:bounds) else { return false }
+            return rect.width > 300 && rect.height > 200
+        }
+    }
+
+    // AppKit still exposes an inactive sheet while withholding its focused
+    // element and XPC window. Do not spend the panel timeout in that state.
+    private func waitForFocus(_ sheet: Node? = nil) async throws {
+        guard !onScreen else { return }
+        await focusChanged?(true)
+        let deadline = ProcessInfo.processInfo.systemUptime + 600
+        while !onScreen {
+            try ready()
+            if let sheet, let current = panel(), !CFEqual(current.el, sheet.el) {
+                throw Problem("Окно выбора файлов Spotify закрыто.")
+            }
+            if ProcessInfo.processInfo.systemUptime >= deadline {
+                throw Problem("Время ожидания истекло. Откройте Spotify и повторите импорт.")
+            }
+            try await Task.sleep(nanoseconds:300_000_000)
+        }
+        try ready()
+        if let sheet, !currentPanel(sheet), locationField() == nil { throw Problem("Окно выбора файлов Spotify закрыто.") }
+        await focusChanged?(false)
+    }
+
+    // Only repeat navigation, never Open or Import. Reacquire the service
+    // after application switches and confirm focus belongs to this sheet.
     private func goToFolder(_ dir: URL, in sheet: Node) async throws {
         let error = "Не удалось открыть переход к папке. Оставьте Spotify на экране и повторите импорт."
         var path: Node?
         for (attempt, timeout) in [1.6, 2.4, 4.0].enumerated() {
             if let field = locationField() { path = field; break }
-            let _: Bool = try await wait(error, seconds: 4, interval: 100) {
+            let _: Bool = try await wait(error, seconds: 8, interval: 100, foreground: true) {
                 if self.locationField() != nil { return true }
                 guard self.currentPanel(sheet), sheet.named("CancelButton")?.enabled == true,
                       let focus = self.app.element("AXFocusedUIElement"), focus.owner == self.pid,
-                      focus.role != "AXTextField",
-                      self.process.isActive || self.panelHost() != nil else { return nil }
+                      focus.role != "AXTextField" else { return nil }
                 return true
             }
             if let field = locationField() { path = field; break }
@@ -365,22 +406,33 @@ final class SpotifyDriver {
             if path != nil { break }
         }
         let target = dir.path + "/"
+        try await waitForFocus(sheet)
         guard let path, path.owner == pid else { throw Problem(error) }
         guard path.set("AXValue", target as CFString), path.string("AXValue") == target
         else { throw Problem("Не удалось выбрать временное расположение.") }
         try await Task.sleep(nanoseconds: 650_000_000)
+        try await waitForFocus(sheet)
         guard path.string("AXValue") == target else { throw Problem("Адрес папки изменился.") }
         try panelKey(36, character: 13, sheet: sheet, field: path)
     }
 
-    private func matchingTable(in sheet: Node, files: [URL]) -> Node? {
+    private func matchingTable(in sheet: Node, files: [URL]) -> (table: Node, rows: [Node])? {
         guard currentPanel(sheet) else { return nil }
-        return sheet.walk(skipFileLists: true) { node in
+        let wanted = Set(files.map { $0.standardizedFileURL.path })
+        let capacity = BatchPlan.limit * BatchPlan.batchesPerFolder
+        var matches = [Node]()
+        let table = sheet.walk(skipFileLists: true) { node in
             guard ["AXOutline","AXTable"].contains(node.role) else { return false }
             let rows = node.list("AXRows")
-            guard (files.count...files.count * 2 + 1).contains(rows.count) else { return false }
-            return SpotifyUI.selectionIsExact(rows.compactMap { $0.audioURL() }, files)
+            guard (files.count...capacity * 2 + 1).contains(rows.count) else { return false }
+            matches = rows.filter { row in
+                guard let url = row.audioURL(), url.isFileURL else { return false }
+                return wanted.contains(url.standardizedFileURL.path)
+            }
+            return SpotifyUI.selectionIsExact(matches.compactMap { $0.audioURL() }, files)
         }
+        guard let table else { return nil }
+        return (table, matches)
     }
     private func locationField() -> Node? {
         for root in [app,panelHost()?.1].compactMap({$0}) {
@@ -396,7 +448,7 @@ final class SpotifyDriver {
         return panel()?.named("PathTextField")
     }
 
-    @MainActor private func focusSpotify() {
+    @MainActor func beginImport() {
         guard !process.isActive else { return }
         if NSApp?.isActive == true { NSApp.yieldActivation(to: process) }
         process.activate(options: [])
@@ -485,7 +537,9 @@ final class SpotifyDriver {
 
     func prepare(_ files: [URL], allowedTotals: ClosedRange<Int>) async throws {
         try ready()
-        await focusSpotify()
+        // A background Spotify window may acknowledge AXPress but never
+        // present the modal. Resume here before acquiring any button handles.
+        try await waitForFocus()
         guard let dir = files.first?.deletingLastPathComponent(), files.allSatisfy({ $0.deletingLastPathComponent() == dir }),
               SpotifyUI.selectionIsExact(files, files), panel() == nil, let w = window, page(w),
               let start = w.button(importButtons) else { throw Problem("Проверьте раздел «Добавленные файлы» в Spotify.") }
@@ -494,11 +548,11 @@ final class SpotifyDriver {
             throw Problem("Список файлов Spotify изменился во время подготовки. Проверьте его перед импортом.")
         }
         try start.press()
-        let pick: Node = try await wait("Не найдена кнопка «Выбрать файлы». Если Spotify показал подсказку, прочитайте её и закройте окно импорта.") {
+        let pick: Node = try await wait("Не найдена кнопка «Выбрать файлы». Если Spotify показал подсказку, прочитайте её и закройте окно импорта.", foreground: true) {
             self.window?.button(self.selectButtons)
         }
         try pick.press()
-        let sheet: Node = try await wait("Spotify не показал системный диалог.") { self.panel() }
+        let sheet: Node = try await wait("Spotify не показал системный диалог.", foreground: true) { self.panel() }
         do {
             try await selectFiles(files, dir: dir, in: sheet)
         } catch {
@@ -516,18 +570,31 @@ final class SpotifyDriver {
             throw error
         }
         let _: Node = try await review(files.count)
+        lastDirectory = dir
     }
 
     private func selectFiles(_ files: [URL], dir: URL, in sheet: Node) async throws {
         // AppKit remembers the last folder. Usually batches 2…N need no keys.
         try await Task.sleep(nanoseconds: 400_000_000)
-        if matchingTable(in: sheet, files: files) == nil {
+        func find(_ seconds: Double) async throws -> (table: Node, rows: [Node])? {
+            let until = ProcessInfo.processInfo.systemUptime + seconds
+            repeat {
+                try ready()
+                if let result = matchingTable(in: sheet, files: files) { return result }
+                if ProcessInfo.processInfo.systemUptime >= until { return nil }
+                try await Task.sleep(nanoseconds:140_000_000)
+            } while true
+        }
+        let remembered = try await find(lastDirectory == dir ? 2 : 0)
+        let table: Node, rows: [Node]
+        if let remembered {
+            (table,rows) = remembered
+        } else {
             try await goToFolder(dir, in: sheet)
+            (table,rows) = try await wait("Файлы не найдены в окне Spotify. Для выбора включите вид списком.", foreground: true) {
+                self.matchingTable(in: sheet, files: files)
+            }
         }
-        let table: Node = try await wait("Файлы не найдены в окне Spotify. Для выбора включите вид списком.") {
-            self.matchingTable(in: sheet, files: files)
-        }
-        let rows = table.fileRows()
         guard SpotifyUI.selectionIsExact(rows.compactMap { $0.audioURL() }, files) else {
             throw Problem("Во время выбора изменился список файлов.")
         }
@@ -535,16 +602,17 @@ final class SpotifyDriver {
         try await Task.sleep(nanoseconds: 250_000_000)
         if !SpotifyUI.selectionIsExact(table.list("AXSelectedRows").compactMap({ $0.audioURL() }), files) {
             for row in rows { _ = row.set("AXSelected", kCFBooleanTrue) }
-            if table.list("AXSelectedRows").count != files.count {
+            if table.list("AXSelectedRows").count != files.count, process.isActive,
+               SpotifyUI.selectionIsExact(table.list("AXRows").compactMap({ $0.audioURL() }), files) {
                 _ = table.set("AXFocused", kCFBooleanTrue)
                 try panelKey(0, flags: [.maskCommand], sheet: sheet)
             }
         }
-        let _: Bool = try await wait("Выделение не совпадает с партией. Файлы не отправлены.", seconds: 4) {
+        let _: Bool = try await wait("Выделение не совпадает с партией. Файлы не отправлены.", seconds: 4, foreground: true) {
             let chosen = table.list("AXSelectedRows")
             return chosen.count == files.count && SpotifyUI.selectionIsExact(chosen.compactMap { $0.audioURL() }, files) ? true : nil
         }
-        guard let current = matchingTable(in: sheet, files: files), CFEqual(current.el, table.el),
+        guard let current = matchingTable(in: sheet, files: files), CFEqual(current.table.el, table.el),
               let open = sheet.named("OKButton"), ["Открыть","Open"].contains(open.text),
               SpotifyUI.selectionIsExact(table.list("AXSelectedRows").compactMap({ $0.audioURL() }), files)
         else { throw Problem("Выбор изменился перед открытием.") }
@@ -552,7 +620,7 @@ final class SpotifyDriver {
     }
 
     private func review(_ count: Int) async throws -> Node {
-        try await wait("Состав очереди в Spotify не подтверждён. Проверьте окно импорта.", seconds: 35) {
+        try await wait("Состав очереди в Spotify не подтверждён. Проверьте окно импорта.", seconds: 35, foreground: true) {
             guard let w = self.window, self.panel() == nil, let submit = w.button(self.importButtons),
                   SpotifyUI.matchesReview(w.labels(skipRows: true), count: count) else { return nil }
             return submit
@@ -587,7 +655,7 @@ final class SpotifyDriver {
     }
 
     private func waitForNextImport(seconds: Double, allowedTotals: ClosedRange<Int>? = nil) async throws {
-        let _: Bool = try await wait("Spotify не закрыл окно импорта. Проверьте очередь.", seconds: seconds, interval: 260) {
+        let _: Bool = try await wait("Spotify не закрыл окно импорта. Проверьте очередь.", seconds: seconds, interval: 260, foreground: true) {
             guard let w = self.window, self.panel() == nil, self.page(w),
                   w.button(self.selectButtons) == nil, w.button(self.importButtons) != nil else { return nil }
             let texts = w.labels(skipRows: true)

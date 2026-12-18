@@ -84,6 +84,8 @@ struct LibraryIndex: Decodable {
 
 struct BatchPlan {
     static let limit = 10
+    // Keep AX table scans bounded even for very large libraries.
+    static let batchesPerFolder = 12
     let groups: [[Recording]]
     init(_ tracks: [Recording]) {
         groups = stride(from: 0, to: tracks.count, by: Self.limit).map {
@@ -130,6 +132,24 @@ struct Checkpoint: Codable {
             guard exact else { return nil }
         }
         return result
+    }
+    // A picker directory may now contain several submitted groups. Still
+    // require the complete, hash-verified membership of each group separately.
+    func verifiedGroups(_ files: [URL], among tracks: [Recording]) -> [(Recording,URL)] {
+        guard !uncertain.isEmpty else { return verifiedBatch(files, among: tracks) ?? [] }
+        let byHash = Dictionary(grouping: tracks, by: \.oid)
+        let byID = Dictionary(grouping: files) { file in
+            file.deletingPathExtension().lastPathComponent.split(separator: "[").last.map(String.init)
+        }
+        var matches = [(Recording,URL)]()
+        for i in stride(from: 0, to: uncertain.count, by: BatchPlan.limit) {
+            let batch = uncertain[i..<min(i + BatchPlan.limit, uncertain.count)]
+            let songs = batch.compactMap { byHash[$0]?.first }
+            let paths = songs.flatMap { byID[$0.id + "]"] ?? [] }
+            if songs.count == batch.count, paths.count == songs.count,
+               let group = verifiedBatch(paths, among: songs) { matches += group }
+        }
+        return matches
     }
     // Only the live run that submitted these batches can append another one.
     // On restart the caller has no in-memory history and must reconcile first.

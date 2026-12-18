@@ -41,6 +41,7 @@ final class ImportState: ObservableObject {
     @Published var complete = 0
     @Published var blocked = false
     @Published var batch = ""
+    var didHandOff: (([String]) -> Void)?
     var task: Task<Void, Never>?
     private(set) var ledger = Checkpoint()
     private let journalOverride: URL?
@@ -212,8 +213,10 @@ final class ImportState: ObservableObject {
         for folder in try fm.contentsOfDirectory(at:root,includingPropertiesForKeys:nil) where folder.lastPathComponent.hasPrefix("Origin-") {
             try Task.checkCancellation()
             guard folder.resolvingSymlinksInPath().path == folder.path,
-                  let files = try? fm.contentsOfDirectory(at:folder,includingPropertiesForKeys:nil,options:.skipsHiddenFiles),
-                  let group = ledger.verifiedBatch(files, among: tracks) else { continue }
+                  let files = try? fm.contentsOfDirectory(at:folder,includingPropertiesForKeys:nil,options:.skipsHiddenFiles)
+            else { continue }
+            let group = ledger.verifiedGroups(files, among: tracks)
+            if group.isEmpty { continue }
             if afterReset {
                 guard try await driver.library() > 0 else { return [] }
                 let hits = try await driver.visibleMatches(group.map { $0.1 })
@@ -259,21 +262,28 @@ final class ImportState: ObservableObject {
         }
     }
 
-    // Keep every path handed to Spotify alive until the run settles. At most
-    // one more batch is prepared ahead; it has its own private picker folder.
+    // The picker remembers a directory. Only expose a batch after it is ready,
+    // and never move or replace a file once Spotify has seen its path.
     func run(_ pending: [Recording], test: Bool, driver: ImportDriver, root: URL,
              load: @escaping ([Recording],URL) async throws -> [URL]) async throws {
         let fm = FileManager.default
         let groups = BatchPlan(pending).groups
         guard !groups.isEmpty else { return }
         let previous = try await driver.library()
-        let folders = groups.map { _ in root.appendingPathComponent("Origin-" + UUID().uuidString, isDirectory:true) }
+        let folders = groups.map { _ in root.appendingPathComponent(".stage-" + UUID().uuidString, isDirectory:true) }
+        var picker = root
+        var presented = [URL: [String:URL]]()
         var sent = [String](), files = [URL]()
         var created = Set<Int>()
         defer {
             let protected = Set(ledger.uncertain)
-            for i in created where test || protected.isDisjoint(with: groups[i].map(\.oid)) {
-                try? fm.removeItem(at: folders[i])
+            for i in created { try? fm.removeItem(at: folders[i]) }
+            for (folder, items) in presented {
+                if test || protected.isDisjoint(with: items.keys) {
+                    try? fm.removeItem(at: folder)
+                } else {
+                    for (oid, file) in items where !protected.contains(oid) { try? fm.removeItem(at:file) }
+                }
             }
         }
         try await withThrowingTaskGroup(of: [URL].self) { loader in
@@ -289,11 +299,24 @@ final class ImportState: ObservableObject {
                 try Task.checkCancellation()
                 batch = (test ? "Проверка" : "Партия") + " \(i+1) из \(groups.count) · \(group.count) шт."
                 status = test ? "Готовим проверку…" : "Готовим файлы для Spotify…"
-                guard let urls = try await loader.next(), urls.count == group.count,
+                guard let loaded = try await loader.next(), loaded.count == group.count,
                       folders[i].resolvingSymlinksInPath().path == folders[i].path,
-                      urls.allSatisfy({ $0.deletingLastPathComponent().path == folders[i].path }),
-                      SpotifyUI.selectionIsExact(try fm.contentsOfDirectory(at:folders[i], includingPropertiesForKeys:nil, options:.skipsHiddenFiles), urls)
+                      loaded.allSatisfy({ $0.deletingLastPathComponent().path == folders[i].path && $0.resolvingSymlinksInPath().path == $0.path }),
+                      SpotifyUI.selectionIsExact(try fm.contentsOfDirectory(at:folders[i], includingPropertiesForKeys:nil, options:.skipsHiddenFiles), loaded)
                 else { throw Problem("Во временной папке не совпал состав партии.") }
+                if i.isMultiple(of: BatchPlan.batchesPerFolder) {
+                    picker = root.appendingPathComponent("Origin-" + UUID().uuidString, isDirectory:true)
+                    try fm.createDirectory(at:picker, withIntermediateDirectories:false, attributes:[.posixPermissions:0o700])
+                    presented[picker] = [:]
+                }
+                guard picker.resolvingSymlinksInPath().path == picker.path else { throw Problem("Папка импорта изменилась.") }
+                var urls = [URL]()
+                for (song, file) in zip(group, loaded) {
+                    let dest = picker.appendingPathComponent(file.lastPathComponent)
+                    try fm.moveItem(at:file, to:dest)
+                    presented[picker]?[song.oid] = dest
+                    urls.append(dest)
+                }
                 if i + 1 < groups.count { try schedule(i+1) }
                 try Task.checkCancellation()
                 status = "Сверяем файлы в окне Spotify…"
@@ -314,6 +337,7 @@ final class ImportState: ObservableObject {
                 }
                 sent += group.map(\.oid)
                 files += urls
+                didHandOff?(group.map(\.id))
                 status = "Передано в Spotify — \(sent.count) из \(pending.count)."
             }
         }
@@ -350,6 +374,10 @@ final class ImportState: ObservableObject {
             defer { busy = false; task = nil }
             do {
                 let driver = try SpotifyDriver()
+                driver.focusChanged = { [weak state = self] waiting in
+                    state?.status = waiting ? "Вернитесь в Spotify. Импорт продолжится автоматически." : "Сверяем файлы в окне Spotify…"
+                }
+                driver.beginImport()
                 let fetcher = Fetcher()
                 defer { fetcher.close() }
                 let fm = FileManager.default

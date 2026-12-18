@@ -35,6 +35,9 @@ private typealias Object = [String: Any]
         importer.$batch.dropFirst().sink { [weak self] s in
             self?.emit(["kind":"batch","text":s])
         }.store(in: &observers)
+        importer.didHandOff = { [weak self] ids in
+            self?.emit(["kind":"processing","ids":ids])
+        }
     }
     @objc func openQueue(_ e: NSAppleEventDescriptor, reply: NSAppleEventDescriptor) {
         if let code = e.paramDescriptor(forKeyword: AEKeyword(keyDirectObject))?.stringValue,
@@ -64,7 +67,7 @@ private typealias Object = [String: Any]
         let ids = args["ids"] as? [String] ?? []
         let identity = args["identity"] as? String ?? ""
         switch cmd {
-        case "forget": api = nil; readerID = ""
+        case "forget": try SpotifyAPI.forget(); api = nil; readerID = ""
         case "access", "detect":
             if cmd == "access" { importer.requestAccess() }
             emit(["kind":"devices","spotify":MusicClient.spotify.state,"yandex":MusicClient.yandex.state,
@@ -91,9 +94,8 @@ private typealias Object = [String: Any]
                 if moved && stale >= 3 { break }
                 try await Task.sleep(nanoseconds:850_000_000)
             }
-        case "login":
-            let reader = try await SpotifyAPI.signIn(edit:false)
-            let user = try await reader.profile()
+        case "login", "resume":
+            guard let (reader,user) = try await SpotifyAPI.reader(interactive:cmd=="login",expected:identity) else { return }
             let uid = try user.identity
             if !identity.isEmpty && identity != uid { throw Problem("Войдите в тот же аккаунт Spotify.") }
             let songs = try await reader.liked { done, total in

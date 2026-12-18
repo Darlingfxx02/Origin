@@ -66,7 +66,7 @@ impl App {
             label(
                 ui,
                 boxat(x, cy + 63., w, 24.),
-                "Вход откроется в браузере. Для сверки нужен только доступ к чтению.",
+                "Первый вход через браузер. Origin запомнит аккаунт на этом компьютере.",
                 12.5,
                 false,
                 DIM,
@@ -368,7 +368,8 @@ impl App {
         ) {
             self.popup = Some(Dialog::Clear)
         }
-        let pending = self.queue.pending().count();
+        let processing = self.queue.processing.len();
+        let pending = self.queue.pending().count().saturating_sub(processing);
         let size = self
             .queue
             .pending()
@@ -380,13 +381,17 @@ impl App {
             x,
             y + 66.,
             w,
-            &format!(
-                "К отправке — {} из {}   ·   {:.1} МБ   ·   Партий — {}",
-                pending,
-                self.queue.tracks.len(),
-                size,
-                pending.div_ceil(10)
-            ),
+            &if processing > 0 {
+                format!("Передано на обработку — {processing}   ·   Осталось отправить — {pending}")
+            } else {
+                format!(
+                    "К отправке — {} из {}   ·   {:.1} МБ   ·   Партий — {}",
+                    pending,
+                    self.queue.tracks.len(),
+                    size,
+                    pending.div_ceil(10)
+                )
+            },
             14.,
             false,
             SUB,
@@ -465,6 +470,8 @@ impl App {
                         true,
                         LIME,
                     );
+                } else if self.queue.processing.contains(&ix) {
+                    txt(ui, right - 168., cy, 166., "В обработке", 13., true, SUB)
                 } else if self.queue.unconfirmed.contains(&ix) {
                     txt(
                         ui,
