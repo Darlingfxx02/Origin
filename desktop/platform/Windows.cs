@@ -172,10 +172,15 @@ namespace Origin {
                 if(installed==null || !ids.SequenceEqual(installedIds)) throw new IOException("Сначала установите выбранные файлы.");
                 var batchFiles=installed;
                 bool submitted=false;
+                var pendingDirs=new List<string>();
                 string dir=null;
                 var fileIds=installed.Zip(installedIds,(path,id)=>new {path,id}).ToDictionary(x=>x.path,x=>x.id);
                 try {
-                    await Spotify.Present(batchFiles,new ProgressSink(),c,()=>{ submitted=true; },
+                    await Spotify.Present(batchFiles,new ProgressSink(),c,()=>{
+                        pendingDirs.Add(dir);
+                        dir=null;
+                        submitted=true;
+                    },
                         async group=>{
                             dir=Path.Combine(Path.GetTempPath(),"OriginBatch-"+Guid.NewGuid().ToString("N"));
                             Directory.CreateDirectory(dir);
@@ -190,14 +195,14 @@ namespace Origin {
                             // A partial count alone cannot identify individual recordings.
                             Send(new {kind=added==group.Length?"received":"unconfirmed",ids=group.Select(file=>fileIds[file]).ToArray()});
                             submitted=false;
-                            Clean(dir);
-                            dir=null;
+                            foreach(var folderToClean in pendingDirs) Clean(folderToClean);
+                            pendingDirs.Clear();
                         });
                 } catch {
                     installed=null; installedIds=null;
                     Send(new {kind="reset_files"});
                     if(submitted) Send(new {kind="blocked"});
-                    else Clean(dir);
+                    if(dir!=null) Clean(dir);
                     throw;
                 }
                 installed=null; installedIds=null;

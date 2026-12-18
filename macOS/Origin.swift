@@ -2,6 +2,16 @@ import ApplicationServices
 import AppKit
 import Combine
 
+protocol ImportDriver {
+    func library() async throws -> Int
+    func prepare(_ files: [URL], allowedTotals: ClosedRange<Int>) async throws
+    func discardPreview(_ count: Int) async throws
+    func send(_ count: Int, allowedTotals: ClosedRange<Int>, checkpoint: () async throws -> Void) async throws
+    func settle(previous: Int, count: Int, progress: (Int) -> Void) async throws -> Int
+    func visibleMatches(_ files: [URL]) async throws -> Set<Int>
+}
+extension SpotifyDriver: ImportDriver {}
+
 @MainActor
 final class ImportState: ObservableObject {
     @Published var migrating = false
@@ -33,8 +43,11 @@ final class ImportState: ObservableObject {
     @Published var batch = ""
     var task: Task<Void, Never>?
     private(set) var ledger = Checkpoint()
+    private let journalOverride: URL?
+    init(journal: URL? = nil) { journalOverride = journal }
     private var journal: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        if let journalOverride { return journalOverride }
+        return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Origin/spotify-queue" + (identity.map { "-" + $0 } ?? "") + ".json")
     }
     private func persist(_ snapshot: Checkpoint) throws {
@@ -195,32 +208,47 @@ final class ImportState: ObservableObject {
         let root = try fm.url(for:.cachesDirectory,in:.userDomainMask,appropriateFor:nil,create:false)
             .appendingPathComponent("app.origin.spotifyimport/Batches",isDirectory:true)
         guard fm.fileExists(atPath: root.path) else { return [] }
+        var matches = [String: (Recording,URL)]()
         for folder in try fm.contentsOfDirectory(at:root,includingPropertiesForKeys:nil) where folder.lastPathComponent.hasPrefix("Origin-") {
             try Task.checkCancellation()
             guard folder.resolvingSymlinksInPath().path == folder.path,
                   let files = try? fm.contentsOfDirectory(at:folder,includingPropertiesForKeys:nil,options:.skipsHiddenFiles),
                   let group = ledger.verifiedBatch(files, among: tracks) else { continue }
-            if afterReset, try await driver.library() == 0 { return [] }
-            let hits = try await driver.visibleMatches(group.map { $0.1 })
-            if hits.isEmpty { continue }
             if afterReset {
+                guard try await driver.library() > 0 else { return [] }
+                let hits = try await driver.visibleMatches(group.map { $0.1 })
+                if hits.isEmpty { continue }
                 try ledger.beforePress(group.map { $0.0 })
                 blocked = true
+                return group.indices.filter { hits.contains($0) }.map { group[$0].0 }
             }
-            return group.indices.filter { hits.contains($0) }.map { group[$0].0 }
+            for item in group { matches[item.0.oid] = item }
         }
-        return []
+        let cached = ledger.uncertain.compactMap { matches[$0] }
+        let hits = try await driver.visibleMatches(cached.map { $0.1 })
+        return cached.indices.filter { hits.contains($0) }.map { cached[$0].0 }
     }
 
-    func resolve(_ confirmed: [Recording] = []) {
+    // Old releases sometimes counted device-only failures as successful.
+    // Stage corrections in memory and persist them only on explicit approval.
+    func reviewFailures(_ tracks: [Recording], snapshot: CloudSnapshot) -> [Recording] {
+        let failures = snapshot.retryCandidates(tracks.filter { ledger.submitted.contains($0.oid) })
+        if !failures.isEmpty { blocked = true }
+        return failures
+    }
+
+    func resolve(_ confirmed: [Recording] = [], retry: [Recording] = []) {
         do {
             var verified = ledger
+            let failures = Set(retry.map(\.oid))
+            verified.submitted.removeAll { failures.contains($0) }
             verified.accepted(confirmed:Set(confirmed.map(\.oid)))
             try persist(verified)
-            try reset(identity: nil)
-            status = "Повторите сверку или вставьте код. Выберите только отсутствующие в Spotify треки."
+            try reset(identity: identity)
+            status = "Проверьте очередь перед продолжением."
         } catch { status = error.localizedDescription }
     }
+
     func requestAccess() {
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true]
         trusted = AXIsProcessTrustedWithOptions(options as CFDictionary)
@@ -231,124 +259,130 @@ final class ImportState: ObservableObject {
         }
     }
 
+    // Keep every path handed to Spotify alive until the run settles. At most
+    // one more batch is prepared ahead; it has its own private picker folder.
+    func run(_ pending: [Recording], test: Bool, driver: ImportDriver, root: URL,
+             load: @escaping ([Recording],URL) async throws -> [URL]) async throws {
+        let fm = FileManager.default
+        let groups = BatchPlan(pending).groups
+        guard !groups.isEmpty else { return }
+        let previous = try await driver.library()
+        let folders = groups.map { _ in root.appendingPathComponent("Origin-" + UUID().uuidString, isDirectory:true) }
+        var sent = [String](), files = [URL]()
+        var created = Set<Int>()
+        defer {
+            let protected = Set(ledger.uncertain)
+            for i in created where test || protected.isDisjoint(with: groups[i].map(\.oid)) {
+                try? fm.removeItem(at: folders[i])
+            }
+        }
+        try await withThrowingTaskGroup(of: [URL].self) { loader in
+            func schedule(_ i: Int) throws {
+                try Task.checkCancellation()
+                let dir = folders[i], group = groups[i]
+                try fm.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+                created.insert(i)
+                loader.addTask { try await load(group,dir) }
+            }
+            try schedule(0)
+            for (i, group) in groups.enumerated() {
+                try Task.checkCancellation()
+                batch = (test ? "Проверка" : "Партия") + " \(i+1) из \(groups.count) · \(group.count) шт."
+                status = test ? "Готовим проверку…" : "Готовим файлы для Spotify…"
+                guard let urls = try await loader.next(), urls.count == group.count,
+                      folders[i].resolvingSymlinksInPath().path == folders[i].path,
+                      urls.allSatisfy({ $0.deletingLastPathComponent().path == folders[i].path }),
+                      SpotifyUI.selectionIsExact(try fm.contentsOfDirectory(at:folders[i], includingPropertiesForKeys:nil, options:.skipsHiddenFiles), urls)
+                else { throw Problem("Во временной папке не совпал состав партии.") }
+                if i + 1 < groups.count { try schedule(i+1) }
+                try Task.checkCancellation()
+                status = "Сверяем файлы в окне Spotify…"
+                try await driver.prepare(urls, allowedTotals: previous...(previous + sent.count))
+                if test {
+                    try await driver.discardPreview(group.count)
+                    continue
+                }
+                status = "Передаём в Spotify…"
+                try await driver.send(group.count, allowedTotals: previous...(previous + sent.count + group.count)) {
+                    try Task.checkCancellation()
+                    var next = self.ledger
+                    try next.beforePress(group, following:sent)
+                    var hashes = next.preparedHashes ?? [:]
+                    for (track,file) in zip(group,urls) { hashes[track.oid] = try Checkpoint.digest(file) }
+                    next.preparedHashes = hashes
+                    try self.persist(next)
+                }
+                sent += group.map(\.oid)
+                files += urls
+                status = "Передано в Spotify — \(sent.count) из \(pending.count)."
+            }
+        }
+        if test {
+            guard try await driver.library() == previous else { throw Problem("Во время теста изменился счётчик Spotify.") }
+            return
+        }
+        batch = "Проверяем импорт"
+        let added = try await driver.settle(previous: previous, count: sent.count) { n in
+            self.status = "В «Импортировано» — \(n) из \(sent.count). Ждём окончания обработки…"
+        }
+        try Task.checkCancellation()
+        var confirmed = Set(pending.indices)
+        if added != pending.count {
+            confirmed = try await driver.visibleMatches(files)
+            if confirmed.count > added { confirmed = [] }
+        }
+        try Task.checkCancellation()
+        var next = ledger
+        next.accepted(confirmed:Set(confirmed.map { pending[$0].oid }))
+        try persist(next)
+        received = Set(confirmed.map { pending[$0].id })
+        unconfirmed = Set(pending.indices.filter { !confirmed.contains($0) }.map { pending[$0].id })
+        complete = received.count
+        finished = true
+    }
+
     func start(test: Bool) {
         guard !busy, !blocked, test || (!tracks.isEmpty && !finished) else { return }
         busy = true
         batch = ""
         status = "Проверяем Spotify…"
         task = Task {
-            defer {
-                busy = false
-                task = nil
-            }
+            defer { busy = false; task = nil }
             do {
                 let driver = try SpotifyDriver()
                 let fetcher = Fetcher()
                 defer { fetcher.close() }
                 let fm = FileManager.default
                 let demos = (1...11).map {
-                    Recording(
-                        id: String($0), title: "Тест \($0)", artist: "Origin", storage: "", oid: "", bytes: 0)
+                    Recording(id: String($0), title: "Тест \($0)", artist: "Origin", storage: "", oid: "", bytes: 0)
                 }
                 let pending = test ? demos : tracks.filter { !ledger.submitted.contains($0.oid) }
                 if !test { locked = true }
-                let plan = BatchPlan(pending)
-                // Keep a private folder for this run. AppKit can reopen it for
-                // later batches without navigating through the system picker.
-                let batches = try fm.url(for: .cachesDirectory, in: .userDomainMask,
-                    appropriateFor: nil, create: true).appendingPathComponent("app.origin.spotifyimport/Batches", isDirectory: true)
-                try fm.createDirectory(at: batches, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                let batches = try fm.url(for:.cachesDirectory, in:.userDomainMask, appropriateFor:nil, create:true)
+                    .appendingPathComponent("app.origin.spotifyimport/Batches", isDirectory:true)
+                try fm.createDirectory(at:batches, withIntermediateDirectories:true, attributes:[.posixPermissions:0o700])
                 guard batches.resolvingSymlinksInPath().standardizedFileURL == batches.standardizedFileURL else {
                     throw Problem("Проверьте папку временных файлов Origin.")
                 }
-                let dir = batches.appendingPathComponent("Origin-" + UUID().uuidString, isDirectory: true)
-                try fm.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-                defer {
-                    // Spotify may still be reading a batch after an ambiguous submit.
-                    if test || ledger.uncertain.isEmpty { try? fm.removeItem(at: dir) }
-                }
-                var lastTotal: Int?
-                for (idx, group) in plan.groups.enumerated() {
-                    try Task.checkCancellation()
-                    batch =
-                        (test ? "Проверка" : "Партия") + " \(idx+1) из \(plan.groups.count) · \(group.count) шт."
-                    status = "Проверяем «Добавленные файлы»…"
-                    let before = try await driver.library()
-                    if let lastTotal, before != lastTotal {
-                        throw Problem("Медиатека изменилась. Проверьте раздел «Добавленные файлы».")
+                try await run(pending,test:test,driver:driver,root:batches) { group, dir in
+                    if !test { return try await fetcher.receiveBatch(group, in:dir) }
+                    return try group.map { track in
+                        try Task.checkCancellation()
+                        let name = "Test-\(track.id).mp3"
+                        guard let from = Bundle.main.resourceURL?.appendingPathComponent("Preview/\(name)") else { throw Problem("Нет демофайлов.") }
+                        let to = dir.appendingPathComponent(name)
+                        try fm.copyItem(at:from,to:to)
+                        return to
                     }
-                    guard dir.resolvingSymlinksInPath().path == dir.path,
-                          try fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: .skipsHiddenFiles).isEmpty else {
-                        throw Problem("Во временной папке появились другие файлы. Импорт остановлен.")
-                    }
-                    var urls = [URL]()
-                    if test {
-                        for track in group {
-                            try Task.checkCancellation()
-                            let name = "Test-\(track.id).mp3"
-                            guard let from = Bundle.main.resourceURL?.appendingPathComponent("Preview/\(name)")
-                            else { throw Problem("Нет демофайлов.") }
-                            let to = dir.appendingPathComponent(name)
-                            try fm.copyItem(at: from, to: to)
-                            urls.append(to)
-                        }
-                    } else {
-                        status = "Скачиваем и проверяем файлы…"
-                        urls = try await fetcher.receiveBatch(group, in: dir)
-                    }
-                    status = "Сверяем файлы в окне Spotify…"
-                    try await driver.prepare(urls, expectedTotal: before)
-                    if test {
-                        try await driver.discardPreview(group.count)
-                        lastTotal = before
-                    } else {
-                        status = "Отправляем в Spotify…"
-                        let added = try await driver.send(group.count, previous: before, progress: { n in
-                            self.status = "Spotify добавил \(n) из \(group.count). Проверяем результат…"
-                        }) {
-                            try Task.checkCancellation()
-                            var next = self.ledger
-                            try next.beforePress(group)
-                            next.preparedHashes = try Dictionary(uniqueKeysWithValues:
-                                zip(group,urls).map { ($0.oid, try Checkpoint.digest($1)) })
-                            try self.persist(next)
-                        }
-                        var confirmed = Set(group.indices)
-                        if added != group.count {
-                            confirmed = (try? await driver.visibleMatches(urls)) ?? []
-                            if confirmed.count != added { confirmed = [] }
-                        }
-                        var next = ledger
-                        next.accepted(confirmed: Set(confirmed.map { group[$0].oid }))
-                        try persist(next)
-                        received.formUnion(confirmed.map { group[$0].id })
-                        unconfirmed.formUnion(group.indices.filter { !confirmed.contains($0) }.map { group[$0].id })
-                        complete += confirmed.count
-                        lastTotal = before + added
-                    }
-                    if idx + 1 < plan.groups.count {
-                        for file in urls { try fm.removeItem(at: file) }
-                    }
-                }
-                if test {
-                    let after = try await driver.library()
-                    guard after == lastTotal else { throw Problem("Во время теста изменился счётчик Spotify.") }
-                } else {
-                    finished = true
                 }
                 batch = test ? "Проверка пройдена" : "Очередь завершена"
-                status =
-                    test
-                    ? "Spotify показал две очереди, 10 и 1 файл. Обе закрыты без отправки."
-                    : "Передано в Spotify — \(complete). Проверьте результат в «Добавленных файлах»."
+                status = test ? "Spotify показал две очереди, 10 и 1 файл. Обе закрыты без отправки."
+                    : "Подтверждено в Spotify — \(complete). Проверьте остальные треки."
             } catch {
                 if complete == 0 && ledger.uncertain.isEmpty { locked = false }
                 blocked = !ledger.uncertain.isEmpty
-                status =
-                    Task.isCancelled
-                    ? "Очередь остановлена. Закройте окно импорта в Spotify, если оно открыто."
-                    : error.localizedDescription
-                if blocked { status += " Последняя партия могла уйти в облако. Автоповтора не будет." }
+                status = Task.isCancelled ? "Очередь остановлена." : error.localizedDescription
+                if blocked { status += " Проверьте отправленные партии. Автоповтора не будет." }
                 trusted = AXIsProcessTrusted()
             }
         }

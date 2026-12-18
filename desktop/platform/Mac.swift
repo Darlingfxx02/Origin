@@ -14,6 +14,7 @@ private typealias Object = [String: Any]
     private var api: SpotifyAPI?
     private let importer = ImportState()
     private var recovered = [Recording]()
+    private var retry = [Recording]()
     private var readerID = ""
     private var observers = Set<AnyCancellable>()
 
@@ -120,24 +121,47 @@ private typealias Object = [String: Any]
             }
         case "resolve":
             guard importer.blocked else { throw Problem("Сначала проверьте очередь.") }
-            importer.resolve(recovered)
+            let driver = try SpotifyDriver()
+            let latest = try driver.snapshot(includeLocal:true)
+            guard latest.processing.isEmpty else { throw Problem("Дождитесь окончания обработки в Spotify.") }
+            let refreshed = try await importer.recoverCachedBatch(importer.tracks,using:driver)
+            guard latest.retryCandidates(retry).count == retry.count,
+                  Set(refreshed.map(\.oid)) == Set(recovered.map(\.oid)) else {
+                recovered = refreshed
+                retry = latest.retryCandidates(retry)
+                let pending = Set(importer.ledger.uncertain).subtracting(refreshed.map(\.oid))
+                let names = importer.tracks.filter { pending.contains($0.oid) }.map(\.title)
+                emit(["kind":"blocked","found":recovered.count,"remaining":pending.count,"retry":retry.map(\.id),"text":names.joined(separator:", ")])
+                throw Problem("Статус изменился. Проверьте обновлённый список.")
+            }
+            importer.resolve(recovered, retry:retry)
             if importer.blocked { throw Problem(importer.status) }
             emit(["kind":"resolved","ids":recovered.map(\.id)])
             recovered = []
+            retry = []
         case "import", "test":
             let test = cmd == "test"
             guard identity.isEmpty || identity == readerID else { throw Problem("Сначала сверьте аккаунт Spotify.") }
             recovered = []
+            retry = []
             try importer.reset(identity:identity.isEmpty ? nil : identity)
             if !test {
                 guard let url = Bundle.main.url(forResource:"replacements",withExtension:"json") else { throw Problem("Каталог недоступен.") }
                 let rows = try JSONDecoder().decode(LibraryIndex.self,from:Data(contentsOf:url)).rows
                 let lookup = Dictionary(uniqueKeysWithValues:rows.map{($0.id,$0)})
-                let prior = Set(importer.ledger.submitted)
+                var prior = Set(importer.ledger.submitted)
                 var seen = Set<String>()
                 let tracks = ids.compactMap { lookup[$0] }
                 guard !ids.isEmpty && tracks.count == ids.count && tracks.allSatisfy({seen.insert($0.oid).inserted})
                 else { throw Problem("Проверьте состав очереди.") }
+                if !prior.isEmpty, !identity.isEmpty {
+                    let driver = try SpotifyDriver()
+                    _ = try await driver.library()
+                    let state = try driver.snapshot(includeLocal:true)
+                    guard state.processing.isEmpty else { throw Problem("Spotify ещё обрабатывает файлы. Дождитесь завершения импорта.") }
+                    retry = importer.reviewFailures(tracks, snapshot:state)
+                    prior.subtract(retry.map(\.oid))
+                }
                 importer.tracks = tracks.filter { !prior.contains($0.oid) }
                 if !importer.blocked && prior.isEmpty && !identity.isEmpty {
                     recovered = try await importer.recoverCachedBatch(importer.tracks, using: SpotifyDriver(), afterReset: true)
@@ -159,8 +183,8 @@ private typealias Object = [String: Any]
                 }
                 let pending = Set(importer.ledger.uncertain).subtracting(recovered.map(\.oid))
                 let names = importer.tracks.filter { pending.contains($0.oid) }.map(\.title)
-                emit(["kind":"blocked","found":recovered.count,"remaining":pending.count,"text":names.joined(separator:", ")])
-                throw Problem("Проверьте последнюю партию в Spotify перед повторной отправкой.")
+                emit(["kind":"blocked","found":recovered.count,"remaining":pending.count,"retry":retry.map(\.id),"text":names.joined(separator:", ")])
+                throw Problem("Проверьте отправленные треки в Spotify. Автоматического повтора не будет.")
             }
             if !importer.tracks.isEmpty && !importer.finished || test && importer.batch != "Проверка пройдена" {
                 throw Problem(importer.status)

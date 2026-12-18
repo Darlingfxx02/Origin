@@ -54,6 +54,21 @@ fn desktop_flow() {
     h.run_steps(4);
     assert!(app!().popup.is_none() && app!().bridge.sent.is_empty());
 
+    let saved = std::mem::take(&mut app!().queue);
+    app!().queue.tracks = (0..116).collect();
+    app!().queue.blocked = true;
+    app!().queue.retry = (0..9).collect();
+    app!().queue.recovered = 10;
+    shot!("retry");
+    h.get_by_label("Вернуть в очередь").click();
+    shot!("retry-confirm");
+    assert!(matches!(app!().popup, Some(Dialog::Resolve)));
+    h.get_by_label("Отмена").click();
+    h.run_steps(4);
+    assert!(app!().queue.blocked && app!().bridge.sent.is_empty());
+    app!().queue = saved;
+    h.run_steps(3);
+
     h.get_by_label("Лайки Spotify").click();
     shot!("likes");
     assert_eq!(app!().page, Page::Likes);

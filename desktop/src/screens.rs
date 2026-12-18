@@ -249,13 +249,46 @@ impl App {
                 x,
                 y + 75.,
                 w,
-                "Последняя партия могла попасть в Spotify. Проверьте «Добавленные файлы».",
+                if self.queue.retry.is_empty() {
+                    "Проверьте отправленные треки в разделе «Добавленные файлы» Spotify."
+                } else {
+                    "Spotify оставил эти треки на устройстве. После проверки их можно вернуть в очередь."
+                },
                 15.,
                 false,
                 SUB,
             );
             let recovered = self.queue.recovered > 0;
-            if recovered {
+            let failures = self.queue.retry.len();
+            if failures > 0 {
+                let info = format!(
+                    "С ошибкой — {failures}   ·   Уже отправлено — {}",
+                    self.queue.recovered + self.queue.skipped.len()
+                );
+                txt(ui, x, y + 110., w, &info, 15., true, FG);
+                rows(
+                    ui,
+                    boxat(x, y + 131., w, (r.height() - 208.).max(60.)),
+                    "failed_imports",
+                    failures,
+                    |ui, i, rr| {
+                        let t = &self.library.rows[self.queue.retry[i]];
+                        let cy = rr.center().y;
+                        self.art.cover(ui, &t.id, boxat(x + 5., cy - 19., 38., 38.));
+                        pair(ui, x + 56., cy, w - 249., &t.title, &t.artist);
+                        txt(
+                            ui,
+                            rr.right() - 178.,
+                            cy,
+                            176.,
+                            "Только на устройстве",
+                            13.,
+                            false,
+                            SUB,
+                        );
+                    },
+                );
+            } else if recovered {
                 let info = format!(
                     "Найдено в Spotify — {}. Не подтверждено — {}.",
                     self.queue.recovered, self.queue.unresolved
@@ -274,9 +307,22 @@ impl App {
             }
             if self.art.btn(
                 ui,
-                boxat(x, y + if recovered { 178. } else { 103. }, 265., 42.),
+                boxat(
+                    x,
+                    if failures > 0 {
+                        r.bottom() - 59.
+                    } else {
+                        y + if recovered { 178. } else { 103. }
+                    },
+                    265.,
+                    42.,
+                ),
                 "CheckCircle",
-                "Я проверил последнюю партию",
+                if failures > 0 {
+                    "Вернуть в очередь"
+                } else {
+                    "Я проверил отправку"
+                },
                 Primary,
             ) {
                 self.popup = Some(Dialog::Resolve)
@@ -322,11 +368,11 @@ impl App {
         ) {
             self.popup = Some(Dialog::Clear)
         }
+        let pending = self.queue.pending().count();
         let size = self
             .queue
-            .tracks
-            .iter()
-            .map(|&i| self.library.rows[i].bytes)
+            .pending()
+            .map(|i| self.library.rows[i].bytes)
             .sum::<u64>() as f64
             / 1048576.;
         txt(
@@ -335,10 +381,11 @@ impl App {
             y + 66.,
             w,
             &format!(
-                "Треков {}   ·   {:.1} МБ   ·   Партий до 10 файлов — {}",
+                "К отправке — {} из {}   ·   {:.1} МБ   ·   Партий — {}",
+                pending,
                 self.queue.tracks.len(),
                 size,
-                self.queue.tracks.len().div_ceil(10)
+                pending.div_ceil(10)
             ),
             14.,
             false,

@@ -9,6 +9,7 @@ struct Problem: LocalizedError {
 struct Recording: Codable, Identifiable {
     let id, title, artist, storage, oid: String
     let bytes: Int
+    var durationMs: Int? = nil
 
     var source: URL {
         get throws {
@@ -105,7 +106,7 @@ struct Checkpoint: Codable {
     // catalog blobs can establish which tracks were in an old cache directory.
     func verifiedBatch(_ files: [URL], among tracks: [Recording]) -> [(Recording,URL)]? {
         guard (1...BatchPlan.limit).contains(files.count),
-              uncertain.isEmpty || files.count == uncertain.count else { return nil }
+              uncertain.isEmpty || files.count <= uncertain.count else { return nil }
         var result = [(Recording,URL)](), seen = Set<String>()
         for file in files {
             let name = file.deletingPathExtension().lastPathComponent
@@ -122,13 +123,24 @@ struct Checkpoint: Codable {
             }
             result.append((t,file))
         }
+        if !uncertain.isEmpty {
+            let exact = stride(from: 0, to: uncertain.count, by: BatchPlan.limit).contains { i in
+                Set(uncertain[i..<min(uncertain.count, i + BatchPlan.limit)]) == seen
+            }
+            guard exact else { return nil }
+        }
         return result
     }
-    mutating func beforePress(_ group: [Recording]) throws {
-        guard uncertain.isEmpty, group.allSatisfy({ !submitted.contains($0.oid) }) else {
+    // Only the live run that submitted these batches can append another one.
+    // On restart the caller has no in-memory history and must reconcile first.
+    mutating func beforePress(_ group: [Recording], following sent: [String] = []) throws {
+        let hashes = group.map(\.oid)
+        guard uncertain == sent, sent.count % BatchPlan.limit == 0,
+              (1...BatchPlan.limit).contains(group.count), Set(hashes).count == group.count,
+              Set(hashes).isDisjoint(with: submitted + uncertain) else {
             throw Problem("Эта партия уже передавалась. Сначала сверьте «Добавленные файлы».")
         }
-        uncertain = group.map(\.oid)
+        uncertain += hashes
     }
     mutating func accepted(confirmed: Set<String>? = nil) {
         submitted += uncertain.filter { confirmed?.contains($0) ?? true }

@@ -2,8 +2,7 @@ import AppKit
 import ApplicationServices
 import AVFoundation
 
-// Three idle observations confirm a full batch. A partial count must stop
-// changing for 30 seconds before another file picker is allowed to open.
+// Settle the whole run once, after all file pickers have closed.
 struct ImportProgress {
     let before, expected: Int
     private var last: Int?
@@ -46,6 +45,9 @@ struct ImportLabel {
                   (0...1440).contains(m), (0...59).contains(s) else { return false }
             return abs(60*m + s - seconds) <= 1
         }
+    }
+    static func catalog(_ track: Recording) -> Self {
+        Self(title: normalized(track.title), seconds: (track.durationMs ?? -100_000) / 1000)
     }
     static func confirmed(_ labels: [Self], rows: [[String]]) -> Set<Int> {
         var ids = Set<Int>()
@@ -103,6 +105,11 @@ enum SpotifyUI {
         return (1...BatchPlan.limit).contains(expected.count) && rows.count == expected.count &&
             wanted.count == expected.count && paths(rows) == wanted
     }
+    static func canContinue(_ texts: [String]) -> Bool {
+        let lines = Set(texts.map(normalized))
+        return !lines.isDisjoint(with: ["Импортировать","Import"]) &&
+            lines.isDisjoint(with: ["Импорт в медиатеку","Import to Your Library","Import to Library","Выбрать файлы","Select files","Select Files"])
+    }
     static func matchesReview(_ texts: [String], count: Int) -> Bool {
         let lines = Set(texts.map(normalized))
         guard (1...BatchPlan.limit).contains(count),
@@ -110,6 +117,42 @@ enum SpotifyUI {
               !lines.isDisjoint(with: ["Импортировать", "Import"]) else { return false }
         let counters = lines.filter { $0.range(of: #"^\d+ (из|of) \d+$"#, options: .regularExpression) != nil }
         return counters.count == 1 && (counters.contains("1 из \(count)") || counters.contains("1 of \(count)"))
+    }
+}
+
+// The summary above the list includes failed imports from "Only on this device".
+// Use the Imported table for receipts. Ignore pending rows even during recovery.
+struct CloudSnapshot {
+    let count: Int
+    // An error may still be in the Imported table while Spotify moves it.
+    private(set) var importedFailures = 0
+    var successfulCount: Int { count - importedFailures }
+    var completed = [[String]]()
+    var processing = [[String]]()
+    var failed = [[String]]()
+
+    static func isError(_ text: String) -> Bool {
+        text.range(of: #"ошибка импорта|не удалось импортировать|сбой импорта|не удалось загрузить|import failed|upload failed|couldn.t import|import error"#, options: [.regularExpression,.caseInsensitive]) != nil
+    }
+    static func isBusy(_ text: String) -> Bool {
+        text.range(of: #"^(загружаем|загружается|ид[её]т загрузка|обрабатывается|обработка|processing|uploading|waiting to upload|в очереди)(?:\s|[.…]|$)"#, options: [.regularExpression,.caseInsensitive]) != nil
+    }
+    mutating func add(_ cells: [String], imported: Bool, progress: Bool) {
+        if cells.contains(where: Self.isError) {
+            if imported { importedFailures += 1 }
+            failed.append(cells)
+            return
+        }
+        guard imported else { return }
+        if progress || cells.contains(where: Self.isBusy) { processing.append(cells) }
+        else { completed.append(cells) }
+    }
+    func retryCandidates(_ tracks: [Recording]) -> [Recording] {
+        let names = tracks.map(ImportLabel.catalog)
+        let problems = ImportLabel.confirmed(names, rows: failed)
+        return tracks.indices.filter { i in
+            problems.contains(i) && !(completed + processing).contains(where: names[i].matches)
+        }.map { tracks[$0] }
     }
 }
 
@@ -151,10 +194,14 @@ struct Node {
     }
     func press() throws {
         try Task.checkCancellation()
-        guard enabled else { throw Problem("Кнопка «\(text)» сейчас недоступна.") }
+        let label = text
+        guard !label.isEmpty else { throw Problem("Окно Spotify изменилось перед нажатием. Проверьте очередь.") }
+        guard enabled else { throw Problem("Кнопка «\(label)» сейчас недоступна.") }
         let result = AXUIElementPerformAction(el, "AXPress" as CFString)
-        // A modal panel can prevent a synchronous reply. Always verify the next state; never press twice.
-        guard result == .success || result == .cannotComplete else { throw Problem("Spotify не принял нажатие «\(text)».") }
+        // A closing dialog can destroy its AX button before the reply arrives.
+        // Callers verify the next window state instead of repeating the press.
+        guard result == .success || result == .cannotComplete || result == .invalidUIElement || role.isEmpty
+        else { throw Problem("Spotify не принял нажатие «\(label)».") }
     }
     func walk(skipRows: Bool = false, skipFileLists: Bool = false, limit: Int = 2400, match: (Node) -> Bool) -> Node? {
         var stack = [self], left = limit
@@ -361,27 +408,56 @@ final class SpotifyDriver {
         } != nil
     }
 
-    private func emptyImportedTable(_ w: Node) -> Bool {
-        // The sidebar also has a table. Only inspect the Imported region in
-        // the main content, and require one actual row made of column headers.
+    private func importedTable(_ main: Node) -> Node? {
+        main.walk(skipRows: true, match: {
+            $0.string("AXSubrole") == "AXLandmarkRegion" && ["Импортировано","Imported","Imported files"].contains($0.text)
+        })?.walk(skipRows: true, match: { $0.role == "AXTable" })
+    }
+
+    private func cloudTable(_ w: Node) -> (Node, Node, Int)? {
         guard let main = w.walk(skipRows: true, match: { $0.string("AXSubrole") == "AXLandmarkMain" }),
-              main.walk(skipRows: true, match: {
-                  ["AXTextField","AXSearchField","AXProgressIndicator"].contains($0.role)
-              }) == nil,
-              let region = main.walk(skipRows: true, match: {
-                  $0.string("AXSubrole") == "AXLandmarkRegion" && ["Импортировано","Imported","Imported files"].contains($0.text)
-              }),
-              let grid = region.walk(skipRows: true, match: { $0.role == "AXTable" }),
-              grid.attribute("AXElementBusy") as? Bool == false,
-              grid.attribute("AXARIARowCount") as? Int == 1 else { return false }
+              main.walk(skipRows: true, match: { ["AXTextField","AXSearchField"].contains($0.role) }) == nil,
+              let grid = importedTable(main), grid.attribute("AXElementBusy") as? Bool == false,
+              let n = grid.attribute("AXARIARowCount") as? Int, n >= 1 else { return nil }
         let rows = grid.list("AXRows"), headers = grid.list("AXColumnHeaderUIElements")
-        guard rows.count == 1, headers.count >= 2 else { return false }
-        let cells = rows[0].children
-        return cells.count == headers.count && zip(cells, headers).allSatisfy { CFEqual($0.el, $1.el) }
+        guard let header = rows.first, headers.count >= 2, rows.count <= n else { return nil }
+        let cells = header.children
+        guard cells.count == headers.count, zip(cells, headers).allSatisfy({ CFEqual($0.el, $1.el) }) else { return nil }
+        return (main, grid, n - 1)
     }
 
     private func fileCount(_ w: Node, labels: [String]) -> Int? {
-        SpotifyUI.total(labels, emptyTable: emptyImportedTable(w))
+        guard let (_,_,count) = cloudTable(w), SpotifyUI.total(labels, emptyTable: count == 0) != nil else { return nil }
+        return count
+    }
+
+    func snapshot(includeLocal: Bool = false) throws -> CloudSnapshot {
+        try ready()
+        guard let w = window, page(w), panel() == nil, w.button(importButtons) != nil,
+              let (main, grid, count) = cloudTable(w) else {
+            throw Problem("Не вижу таблицу «Импортировано». Закройте поиск и откройте «Добавленные файлы».")
+        }
+        var result = CloudSnapshot(count: count)
+        var tables = [grid]
+        if includeLocal {
+            _ = main.walk(skipRows: true) { item in
+                if item.role == "AXTable" && !CFEqual(item.el,grid.el) { tables.append(item) }
+                return false
+            }
+        }
+        for table in tables {
+            for row in table.list("AXRows").dropFirst() {
+                try Task.checkCancellation()
+                var cells = [String](), active = false
+                _ = row.walk(limit: 90) { item in
+                    if item.role == "AXProgressIndicator" { active = true }
+                    if item.role == "AXStaticText" { cells.append(item.text) }
+                    return false
+                }
+                result.add(cells, imported: CFEqual(table.el,grid.el), progress: active)
+            }
+        }
+        return result
     }
 
     func library() async throws -> Int {
@@ -407,13 +483,14 @@ final class SpotifyDriver {
         }
     }
 
-    func prepare(_ files: [URL], expectedTotal: Int) async throws {
+    func prepare(_ files: [URL], allowedTotals: ClosedRange<Int>) async throws {
         try ready()
         await focusSpotify()
         guard let dir = files.first?.deletingLastPathComponent(), files.allSatisfy({ $0.deletingLastPathComponent() == dir }),
               SpotifyUI.selectionIsExact(files, files), panel() == nil, let w = window, page(w),
               let start = w.button(importButtons) else { throw Problem("Проверьте раздел «Добавленные файлы» в Spotify.") }
-        if fileCount(w, labels: w.labels(skipRows: true)) != expectedTotal {
+        let labels = w.labels(skipRows: true)
+        guard SpotifyUI.canContinue(labels), let total = fileCount(w, labels: labels), allowedTotals.contains(total) else {
             throw Problem("Список файлов Spotify изменился во время подготовки. Проверьте его перед импортом.")
         }
         try start.press()
@@ -486,58 +563,52 @@ final class SpotifyDriver {
         _ = try await review(count)
         guard let close = window?.button(["Закрыть","Close"]) else { throw Problem("Закройте предпросмотр в Spotify.") }
         try close.press()
-        let _: Bool = try await wait("Не удалось закрыть предпросмотр.") {
-            guard let w = self.window, self.page(w), w.button(self.importButtons) != nil else { return nil }
-            return true
-        }
+        try await waitForNextImport(seconds: 14)
     }
 
     func visibleMatches(_ files: [URL]) async throws -> Set<Int> {
         var labels = [ImportLabel]()
         for file in files { labels.append(try await ImportLabel.read(file)) }
-        try ready()
-        guard let w = window, page(w), panel() == nil, w.button(importButtons) != nil else { return [] }
-        var rows = [[String]]()
-        _ = w.walk(skipRows: true) { item in
-            if item.role == "AXRow" {
-                var cells = [String]()
-                _ = item.walk(limit: 75) { cell in
-                    if cell.role == "AXStaticText" { cells.append(cell.text) }
-                    return false
-                }
-                if !cells.isEmpty { rows.append(cells) }
-            }
-            return false
-        }
-        return ImportLabel.confirmed(labels, rows: rows)
+        return ImportLabel.confirmed(labels, rows: try snapshot().completed)
     }
 
-    func send(_ count: Int, previous: Int, progress: (Int) -> Void = { _ in },
-              checkpoint: () async throws -> Void) async throws -> Int {
+    // Only wait for the review to disappear and the library import action
+    // to become available. An active upload is not a success or a blocker.
+    func send(_ count: Int, allowedTotals: ClosedRange<Int>,
+              checkpoint: () async throws -> Void) async throws {
         let button = try await review(count)
         try await checkpoint()
         try ready()
+        guard let w = window, panel() == nil, let current = w.button(importButtons),
+              CFEqual(current.el,button.el), SpotifyUI.matchesReview(w.labels(skipRows:true), count:count)
+        else { throw Problem("Окно импорта изменилось. Проверьте очередь.") }
         try button.press()
+        try await waitForNextImport(seconds: 120, allowedTotals: allowedTotals)
+    }
+
+    private func waitForNextImport(seconds: Double, allowedTotals: ClosedRange<Int>? = nil) async throws {
+        let _: Bool = try await wait("Spotify не закрыл окно импорта. Проверьте очередь.", seconds: seconds, interval: 260) {
+            guard let w = self.window, self.panel() == nil, self.page(w),
+                  w.button(self.selectButtons) == nil, w.button(self.importButtons) != nil else { return nil }
+            let texts = w.labels(skipRows: true)
+            guard SpotifyUI.canContinue(texts), let total = self.fileCount(w, labels: texts) else { return nil }
+            if let allowedTotals, !allowedTotals.contains(total) { throw Problem("Во время отправки изменился список файлов Spotify.") }
+            return true
+        }
+    }
+
+    func settle(previous: Int, count: Int, progress: (Int) -> Void) async throws -> Int {
         var tracker = ImportProgress(previous: previous, count: count)
         var reported: Int?
-        return try await wait("Spotify не подтвердил новую партию. Сверьте «Добавленные файлы» перед продолжением.",
+        return try await wait("Spotify не подтвердил импорт. Проверьте отправленные партии.",
                               seconds: 1200, interval: 2000) {
             let time = ProcessInfo.processInfo.systemUptime
-            guard let w = self.window, self.page(w), w.button(self.importButtons) != nil else {
-                return try tracker.observe(nil, busy:true, now:time)
+            guard let state = try? self.snapshot() else {
+                return try tracker.observe(nil, busy: true, now: time)
             }
-            let texts = w.labels(skipRows: true)
-            if texts.contains(where: { $0.range(of: #"не удалось импортировать|ошибка импорта|сбой импорта|не удалось загрузить|import failed|upload failed|couldn.t import"#, options: [.regularExpression,.caseInsensitive]) != nil }) {
-                throw Problem("Spotify сообщил об ошибке. Проверьте последнюю партию.")
-            }
-            let busy = texts.contains { $0.range(of: #"загружается|идёт загрузка|идет загрузка|обрабатывается|обработка|processing|uploading"#, options: [.regularExpression,.caseInsensitive]) != nil }
-            // A temporarily unmounted list during a refresh is not a deletion.
-            let total = previous == 0 ? self.fileCount(w, labels: texts) : SpotifyUI.total(texts)
-            if let total, total != reported, (0...count).contains(total - previous) {
-                reported = total
-                progress(total - previous)
-            }
-            return try tracker.observe(total, busy:busy, now:time)
+            let n = state.successfulCount - previous
+            if (0...count).contains(n), n != reported { reported = n; progress(n) }
+            return try tracker.observe(state.successfulCount, busy: !state.processing.isEmpty, now: time)
         }
     }
 }

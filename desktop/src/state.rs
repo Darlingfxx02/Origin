@@ -86,6 +86,7 @@ pub struct Queue {
     pub unconfirmed: HashSet<usize>,
     pub recovered: usize,
     pub unresolved: usize,
+    pub retry: Vec<usize>,
     pub review_names: String,
     pub removed: HashSet<String>,
     pub installed: bool,
@@ -573,10 +574,22 @@ impl App {
                     self.queue.unresolved =
                         event["remaining"].as_u64().unwrap_or_default() as usize;
                     self.queue.review_names = text(&event, "text");
+                    self.queue.retry = event["retry"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|id| self.library.ids.get(id.as_str()?).copied())
+                        .filter(|ix| self.queue.tracks.contains(ix))
+                        .collect();
                 }
                 "resolved" => {
                     let matched = ids(&mut event);
-                    if !matched.is_empty() && matched.len() == self.queue.recovered {
+                    if (!matched.is_empty() || !self.queue.retry.is_empty())
+                        && matched.len() == self.queue.recovered
+                    {
+                        for i in self.queue.retry.drain(..) {
+                            self.queue.skipped.remove(&i);
+                        }
                         self.queue.skipped.extend(
                             matched
                                 .iter()

@@ -88,6 +88,13 @@ namespace Origin {
             throw new InvalidOperationException(failure);
         }
 
+        internal static bool LibraryReady(string[] state, bool importEnabled, bool dialogOpen) {
+            return importEnabled && !dialogOpen && state.Intersect(pages).Any() &&
+                !state.Intersect(titles).Any() && !state.Intersect(choose).Any();
+        }
+        internal static bool Pending(string[] state) {
+            return state.Any(t=>Regex.IsMatch(t,"загружаем|загружается|обработка|обрабатывается|processing|uploading",RegexOptions.IgnoreCase));
+        }
         internal sealed class ProgressCounter {
             int last=-1,stable;
             double since;
@@ -108,7 +115,8 @@ namespace Origin {
             if(apps.Length!=1) throw new InvalidOperationException(missing);
             var app=apps[0];
             var window=AutomationElement.FromHandle(app.MainWindowHandle);
-            int batch=0, expected=-1;
+            int batch=0, expected=-1, initial=-1, sent=0;
+            bool pipeline=submitting!=null && settled!=null;
             foreach(var originals in Groups(files)) {
                 stop.ThrowIfCancellationRequested();
                 if(prepare!=null) progress.Report("Готовим копии для Spotify…");
@@ -117,7 +125,8 @@ namespace Origin {
                 string input=Paths(group);
                 var labels=Labels(window);
                 int before=Count(labels);
-                if (before<0 || (expected>=0 && expected!=before) || !labels.Intersect(pages).Any() ||
+                if(initial<0) initial=before;
+                if (before<0 || (pipeline ? before<initial || before>initial+sent : expected>=0 && expected!=before) || !labels.Intersect(pages).Any() ||
                     labels.Intersect(titles).Any() || Picker(window,app.Id)!=null ||
                     Button(window,choose)!=null) throw new InvalidOperationException(missing);
                 string msg = "Партия " + (++batch) + " из " + ((files.Length+9)/10);
@@ -151,7 +160,8 @@ namespace Origin {
                     stop.ThrowIfCancellationRequested();
                     submitting();
                     Press(submit,stop);
-                    progress.Report(msg+" · Ждём окончания обработки в Spotify…");
+                    sent+=group.Length;
+                    progress.Report(msg+" · Передано в Spotify. Проверяем окно импорта…");
                 } else {
                     progress.Report(msg+" · Проверьте файлы в Spotify ("+group.Length+") и нажмите «Импортировать».");
                 }
@@ -162,20 +172,29 @@ namespace Origin {
                     var state=Labels(window);
                     if (state.Any(t=>Regex.IsMatch(t,"ошибка импорта|не удалось импортировать|import failed|upload failed",RegexOptions.IgnoreCase)))
                         throw new IOException("Spotify сообщил об ошибке импорта.");
-                    bool ready=state.Intersect(pages).Any() && !state.Intersect(titles).Any() &&
-                        Button(window,open)!=null && !state.Any(t=>Regex.IsMatch(t,
-                        "загружается|обработка|обрабатывается|processing|uploading",RegexOptions.IgnoreCase));
+                    bool ready=LibraryReady(state,Button(window,open)!=null,Picker(window,app.Id)!=null || Button(window,choose)!=null);
                     int total=Count(state);
-                    if(total>=before && total!=reported) {
-                        reported=total;
-                        progress.Report(msg+" · Spotify добавил "+(total-before)+" из "+group.Length+". Проверяем результат…");
+                    int start=pipeline ? initial : before;
+                    int size=pipeline ? sent : group.Length;
+                    if(pipeline && sent<files.Length) {
+                        if(!ready || total<0) return null;
+                        if(total<initial || total>initial+sent) throw new IOException("Список файлов Spotify изменился.");
+                        return "queued";
                     }
-                    if(!counter.Observe(before,group.Length,total,!ready,clock.Elapsed.TotalSeconds)) return null;
-                    if(settled==null && total!=before+group.Length) throw new IOException("Проверьте последнюю партию в Spotify.");
+                    if(total>=start && total!=reported) {
+                        reported=total;
+                        progress.Report("Проверяем импорт в Spotify · "+(total-start)+" из "+size);
+                    }
+                    bool uploading=Pending(state) || window.FindFirst(TreeScope.Descendants,
+                        new AndCondition(Type(ControlType.ProgressBar),Is(AutomationElement.IsOffscreenProperty,false)))!=null;
+                    if(!counter.Observe(start,size,total,!ready || uploading,clock.Elapsed.TotalSeconds)) return null;
+                    if(settled==null && total!=start+size) throw new IOException("Проверьте последнюю партию в Spotify.");
                     expected=total;
                     return "ok";
-                },"Проверьте отправленные треки в Spotify. Повторной отправки не будет.",stop,1200);
-                if(settled!=null) settled(originals,expected-before);
+                },"Проверьте отправленные треки в Spotify. Повторной отправки не будет.",stop,pipeline && sent<files.Length ? 120 : 1200);
+                if(pipeline) {
+                    if(sent==files.Length) settled(files,expected-initial);
+                } else if(settled!=null) settled(originals,expected-before);
             }
         }
     }
