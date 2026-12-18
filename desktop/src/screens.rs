@@ -518,10 +518,10 @@ impl App {
             }
         }
     }
-    fn devices(&mut self, ui: &Ui, x: f32, y: f32, w: f32, read: bool) {
+    fn devices(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32, read: bool) {
         let size = (w - 14.) / 2.;
         for (i, (cmd, name, ico)) in [
-            ("yandex", "Яндекс Музыка", "MusicNotes"),
+            ("yandex", "Яндекс Музыка", "YandexMusic"),
             ("spotify", "Spotify", "SpotifyLogo"),
         ]
         .into_iter()
@@ -531,34 +531,34 @@ impl App {
             let b = boxat(x, y, size, 79.);
             fill(ui, b, 14, PANEL);
             stroke(ui, b, 14, LINE);
-            let c = if i == 0 {
-                C::from_rgb(255, 195, 56)
+            let (side, color) = if i == 0 {
+                (32., C::WHITE)
             } else {
-                C::from_rgb(61, 220, 123)
+                (36., C::from_rgb(30, 215, 96))
             };
-            fill(
+            self.art.icon(
                 ui,
-                boxat(x + 14., y + 18., 43., 43.),
-                11,
-                c.gamma_multiply(0.13),
+                ico,
+                Rect::from_center_size(pos2(x + 35., b.center().y), Vec2::splat(side)),
+                color,
+                0,
             );
-            self.art
-                .icon(ui, ico, boxat(x + 22., y + 26., 27., 27.), c, 0);
+            let status = if i == 0 { &self.yandex } else { &self.spotify };
             pair(
                 ui,
-                x + 70.,
-                y + 39.,
-                size - if read { 176. } else { 86. },
+                x + 68.,
+                b.center().y,
+                size - if read { 178. } else { 84. },
                 name,
-                if i == 0 { &self.yandex } else { &self.spotify },
+                status,
             );
             if read
-                && self.art.btn(
+                && self.art.device_button(
                     ui,
-                    boxat(b.right() - 97., y + 22., 83., 32.),
-                    "",
-                    "Считать",
-                    Secondary,
+                    boxat(b.right() - 102., b.center().y - 17., 88., 34.),
+                    name,
+                    self.open_clients[i],
+                    self.trusted,
                 )
             {
                 if self.trusted {
@@ -649,7 +649,11 @@ impl App {
                 x,
                 y + 328.,
                 w,
-                "Нажмите «Считать», прокрутите список и остановите чтение в Origin.",
+                if self.trusted {
+                    "Нажмите «Считать», прокрутите список и остановите чтение в Origin."
+                } else {
+                    "Нажмите «Доступ», разрешите чтение окон и вернитесь в Origin."
+                },
                 13.5,
                 false,
                 SUB,
@@ -903,7 +907,7 @@ impl App {
             ),
             (
                 "ArrowUpRight",
-                "Origin 0.4.0",
+                concat!("Origin ", env!("CARGO_PKG_VERSION")),
                 "Исходный код и новые версии на GitHub",
                 "GitHub",
             ),

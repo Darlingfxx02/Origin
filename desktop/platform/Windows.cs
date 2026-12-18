@@ -50,7 +50,10 @@ namespace Origin {
             switch(q.cmd) {
             case "forget": if(reader!=null) reader.Dispose(); reader=null; readerId=null; return;
             case "detect":
-                Send(new {kind="devices",yandex=LocalMusic.State(true),spotify=LocalMusic.State(false),trusted=true});return;
+                var yandexState=LocalMusic.State(true);
+                var spotifyState=LocalMusic.State(false);
+                Send(new {kind="devices",yandex=yandexState,spotify=spotifyState,
+                    yandexOpen=LocalMusic.Handle(true)!=IntPtr.Zero,spotifyOpen=LocalMusic.Handle(false)!=IntPtr.Zero,trusted=true});return;
             case "folder":
                 if(!Directory.Exists(folder)) throw new IOException("Сначала установите треки.");
                 Process.Start(new ProcessStartInfo(folder){UseShellExecute=true});return;

@@ -66,6 +66,7 @@ private typealias Object = [String: Any]
         case "access", "detect":
             if cmd == "access" { importer.requestAccess() }
             emit(["kind":"devices","spotify":MusicClient.spotify.state,"yandex":MusicClient.yandex.state,
+                    "yandexOpen":MusicClient.yandex.running != nil, "spotifyOpen":MusicClient.spotify.running != nil,
                     "trusted":AXIsProcessTrusted()])
         case "playlist":
             let list = try await SourceList.fetch(args["link"] as? String ?? "")

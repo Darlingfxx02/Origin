@@ -120,6 +120,8 @@ mod platform {
 pub struct Bridge {
     pub rx: Receiver<Value>,
     native: Option<platform::Native>,
+    #[cfg(test)]
+    pub sent: Vec<Value>,
 }
 impl Bridge {
     pub fn new() -> Self {
@@ -127,16 +129,30 @@ impl Bridge {
         let native = platform::Native::new(tx.clone())
             .map_err(|e| tx.send(json!({"kind":"error","text":e})))
             .ok();
-        Self { native, rx }
+        Self {
+            native,
+            rx,
+            #[cfg(test)]
+            sent: vec![],
+        }
     }
     #[cfg(test)]
     pub fn offline() -> Self {
         Self {
             native: None,
+            sent: vec![],
             rx: mpsc::channel().1,
         }
     }
+    pub fn connected(&self) -> bool {
+        self.native.is_some()
+    }
     pub fn send(&mut self, data: Value) -> Result<(), String> {
+        #[cfg(test)]
+        if self.native.is_none() {
+            self.sent.push(data);
+            return Ok(());
+        }
         self.native
             .as_mut()
             .ok_or("Модуль платформы недоступен")?
@@ -168,7 +184,11 @@ impl Bridge {
                         ok = public && n > 0
                     }
                     "devices" => {
-                        ok = !public && v["spotify"].is_string() && v["yandex"].is_string()
+                        ok = !public
+                            && v["spotify"].is_string()
+                            && v["yandex"].is_string()
+                            && v["yandexOpen"].is_boolean()
+                            && v["spotifyOpen"].is_boolean()
                     }
                     "done" => break,
                     _ => {}

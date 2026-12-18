@@ -51,10 +51,32 @@ fn desktop_flow() {
     shot!("likes");
     assert_eq!(app!().page, Page::Likes);
     h.get_by_label("Из Яндекс Музыки").click();
-    app!().spotify = "Запущен".into();
-    app!().yandex = "Запущена".into();
+    app!().trusted = true;
+    app!().open_clients = [false, true];
+    app!().spotify = "Открыто".into();
+    app!().yandex = "Не найдено".into();
     shot!("yandex");
     assert_eq!(app!().page, Page::Transfer);
+    h.get_by_label("Считать · Яндекс Музыка").click();
+    h.run_steps(4);
+    assert!(app!().bridge.sent.is_empty());
+    h.get_by_label("Считать · Spotify").hover();
+    shot!("device-hover");
+    h.get_by_label("Считать · Spotify").click();
+    h.run_steps(4);
+    assert_eq!(app!().bridge.sent.last().unwrap()["cmd"], "spotify");
+    app!().busy.clear();
+    app!().status.clear();
+    app!().trusted = false;
+    shot!("device-access");
+    h.get_by_label("Разрешить доступ к окнам · Spotify").click();
+    h.run_steps(4);
+    assert_eq!(app!().bridge.sent.last().unwrap()["cmd"], "access");
+    app!().busy.clear();
+    app!().status.clear();
+    app!().trusted = true;
+    app!().open_clients = [true, true];
+    app!().yandex = "Открыто".into();
     h.set_size(vec2(920., 646.));
     {
         let a = app!();
@@ -71,6 +93,11 @@ fn desktop_flow() {
         }
     }
     shot!("transfer");
+    h.get_by_label("Считать · Яндекс Музыка").click();
+    h.run_steps(4);
+    assert_eq!(app!().bridge.sent.last().unwrap()["cmd"], "yandex");
+    app!().busy.clear();
+    app!().status.clear();
     app!().popup = Some(Dialog::Choose(0));
     shot!("versions");
     app!().popup = None;

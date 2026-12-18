@@ -170,8 +170,48 @@ impl Art {
     }
     pub fn btn(&self, ui: &Ui, r: Rect, icon: &str, name: &str, k: Kind) -> bool {
         let resp = hit(ui, r, (name, r.left().to_bits(), r.top().to_bits()), name);
+        self.paint_button(ui, r, icon, name, k, &resp);
+        resp.clicked()
+    }
+    pub fn device_button(
+        &self,
+        ui: &mut Ui,
+        r: Rect,
+        app: &str,
+        running: bool,
+        trusted: bool,
+    ) -> bool {
+        let mut button = child(ui, r, ("read", app));
+        if !running {
+            button.disable();
+        }
+        let text = if running && !trusted {
+            "Доступ"
+        } else {
+            "Считать"
+        };
+        let label = if !trusted && running {
+            format!("Разрешить доступ к окнам · {app}")
+        } else {
+            format!("Считать · {app}")
+        };
+        let response = hit(&button, r, "action", &label);
+        self.paint_button(&button, r, "", text, Secondary, &response);
+        if !running {
+            response.on_disabled_hover_text(format!("Сначала откройте {app}"));
+            return false;
+        }
+        response.clicked()
+    }
+    fn paint_button(&self, ui: &Ui, r: Rect, icon: &str, name: &str, k: Kind, resp: &Response) {
         let down = resp.is_pointer_button_down_on();
-        let shift = if down { 2. } else { 0. };
+        let shift = if !down {
+            0.
+        } else if k == Primary {
+            2.
+        } else {
+            1.
+        };
         let face = r.translate(vec2(0., shift));
         let hover = resp.hovered();
         let rad = if r.height() > 36. { 11 } else { 8 };
@@ -179,7 +219,14 @@ impl Art {
             fill(ui, r.translate(vec2(0., 3.)), rad, C::from_rgb(141, 150, 8));
             self.icon(ui, "grad", face, C::WHITE, rad);
         } else if k != Flat {
-            fill(ui, r.translate(vec2(0., 3.)), rad, tint(16));
+            // One translucent surface. A second offset fill shows through the face.
+            let intensity = if down {
+                15
+            } else if !ui.is_enabled() {
+                12
+            } else {
+                24
+            };
             fill(
                 ui,
                 face,
@@ -187,13 +234,13 @@ impl Art {
                 if k == Danger {
                     C::from_rgba_premultiplied(43, 10, 10, 38)
                 } else {
-                    tint(11)
+                    tint(intensity)
                 },
             );
-            stroke(ui, face, rad, tint(22))
+            stroke(ui, face, rad, tint(if hover { 40 } else { 20 }))
         }
-        if hover {
-            fill(ui, face, rad, tint(if k == Primary { 50 } else { 19 }))
+        if hover && !down {
+            fill(ui, face, rad, tint(if k == Primary { 50 } else { 15 }))
         }
         let c = match k {
             Primary => INK,
@@ -216,7 +263,6 @@ impl Art {
         }
         ui.painter()
             .galley(pos2(x, face.center().y - g.size().y / 2.), g, c);
-        resp.clicked()
     }
     pub fn action(&self, ui: &Ui, r: Rect, icon: &str, name: &str, active: bool) -> bool {
         let resp =

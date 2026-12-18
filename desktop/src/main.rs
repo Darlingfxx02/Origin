@@ -26,7 +26,7 @@ fn main() -> eframe::Result<()> {
             state::Page::Queue,
             state::Page::Settings,
         ] {
-            app.navigate(page);
+            app.page = page;
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -49,7 +49,13 @@ fn main() -> eframe::Result<()> {
         );
         return Ok(());
     }
-    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).unwrap();
+    // An explicit empty icon tells eframe to preserve the app bundle's Dock icon.
+    // Leaving this unset makes eframe install its own PNG on the first frame.
+    #[cfg(target_os = "macos")]
+    let icon = egui::IconData::default();
+    #[cfg(windows)]
+    let icon =
+        eframe::icon_data::from_png_bytes(include_bytes!("../icons/Origin-Windows.png")).unwrap();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1120., 760.])

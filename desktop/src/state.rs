@@ -137,6 +137,7 @@ pub struct App {
     pub scroll: bool,
     pub spotify: String,
     pub yandex: String,
+    pub open_clients: [bool; 2],
     pub trusted: bool,
     pub busy: String,
     pub status: String,
@@ -181,6 +182,7 @@ impl App {
             scroll: false,
             spotify: "Проверяем…".into(),
             yandex: "Проверяем…".into(),
+            open_clients: [false; 2],
             trusted: cfg!(windows),
             busy: String::new(),
             status: String::new(),
@@ -198,6 +200,16 @@ impl App {
     pub fn idle(&self) -> bool {
         self.busy.is_empty()
     }
+    pub fn refresh_devices(&mut self) {
+        if matches!(self.page, Page::Transfer | Page::Settings)
+            && self.idle()
+            && self.popup.is_none()
+            && self.bridge.connected()
+            && !self.failed
+        {
+            self.cmd(json!({"cmd":"detect"}), "")
+        }
+    }
     pub fn navigate(&mut self, p: Page) {
         self.page = p;
         self.query.clear();
@@ -205,6 +217,7 @@ impl App {
         if self.idle() && !self.failed {
             self.status.clear()
         }
+        self.refresh_devices();
     }
     pub fn error(&mut self, s: &str) {
         self.status = s.into();
@@ -440,6 +453,7 @@ impl App {
                 }
                 "devices" => {
                     self.trusted = event["trusted"] == true;
+                    self.open_clients = [event["yandexOpen"] == true, event["spotifyOpen"] == true];
                     self.yandex = text(&event, "yandex");
                     self.spotify = text(&event, "spotify");
                 }

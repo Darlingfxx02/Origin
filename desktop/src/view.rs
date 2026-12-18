@@ -5,6 +5,14 @@ use std::time::Duration;
 impl App {
     pub fn draw(&mut self, ctx: &Context) {
         self.poll();
+        if ctx.input(|i| {
+            i.events
+                .iter()
+                .any(|e| matches!(e, egui::Event::WindowFocused(true)))
+        }) && self.status.is_empty()
+        {
+            self.refresh_devices()
+        }
         if ctx.input(|i| i.viewport().close_requested())
             && !self.close
             && (!self.idle() || !self.queue.removed.is_empty())
