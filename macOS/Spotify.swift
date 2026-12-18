@@ -61,23 +61,39 @@ func normalized(_ text: String) -> String {
     text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
 }
 
+// A freshly opened Spotify page may render the column headers before its tracks.
+struct ImportBaseline {
+    private var emptySince: Double?
+
+    mutating func observe(_ count: Int?, now: Double) -> Int? {
+        guard count == 0 else { emptySince = nil; return count }
+        guard let since = emptySince else { emptySince = now; return nil }
+        return now - since >= 1.2 ? 0 : nil
+    }
+}
+
 enum SpotifyUI {
-    static func total(_ labels: [String]) -> Int? {
-        for i in labels.indices where labels[i].lowercased().contains("импорт") || labels[i].lowercased().contains("import") {
-            if let count = counter(labels[i]) { return count }
-            for offset in [1,2,3] where i >= offset {
+    static func total(_ labels: [String], emptyTable: @autoclosure () -> Bool = false) -> Int? {
+        var quota = false
+        for i in labels.indices {
+            let value = labels[i].lowercased()
+            guard value.contains("часов импорта") || value.contains("import hours") ||
+                  value.contains("hours of import") || value.contains("час") && value.contains("импорт") else { continue }
+            quota = true
+            for offset in 0...min(3,i) {
                 let part = normalized(labels[i-offset])
-                if part.range(of: #"^[\d ]+ (объект[а-я]*|трек[а-я]*|файл[а-я]*|items?|files?|tracks?)\b"#, options: [.regularExpression,.caseInsensitive]) != nil,
-                   let count = counter(part + " • " + labels[i]) { return count }
+                if part.range(of: #"^[\d ]+ (объект[а-я]*|трек[а-я]*|файл[а-я]*|items?|files?|tracks?)\b"#, options: [.regularExpression,.caseInsensitive]) != nil {
+                    return Int(part.prefix(while: { $0.isNumber || $0 == " " }).filter(\.isNumber))
+                }
             }
         }
-        return nil
-    }
-    static func counter(_ text: String) -> Int? {
-        let value = normalized(text).lowercased()
-        guard value.contains("часов импорта") || value.contains("import hours") || value.contains("hours of import")
-            || value.contains("час") && value.contains("импорт") else { return nil }
-        return Int(value.prefix(while: { $0.isNumber || $0 == " " }).filter(\.isNumber))
+        // Spotify omits the item count for an empty library. The hours quota
+        // can also read 0/100 with dozens of tracks, so it never proves zero.
+        guard quota, emptyTable(), !labels.contains(where: {
+            $0.range(of: #"загрузка|загружается|обработка|обрабатывается|не удалось загрузить|ошибка импорта|loading|processing|failed to load|import failed"#,
+                     options: [.regularExpression, .caseInsensitive]) != nil
+        }) else { return nil }
+        return 0
     }
     static func selectionIsExact(_ rows: [URL], _ expected: [URL]) -> Bool {
         func paths(_ list: [URL]) -> Set<String> {
@@ -177,7 +193,7 @@ final class SpotifyDriver {
     private let process: NSRunningApplication
     private let importButtons = ["Импортировать", "Import"]
     private let selectButtons = ["Выбрать файлы", "Select files", "Select Files"]
-    private let pageNames = ["Добавленные файлы", "Local Files"]
+    private let pageNames = ["Добавленные файлы", "Local Files", "Added Files"]
     private let pid: pid_t
 
     init() throws {
@@ -345,6 +361,29 @@ final class SpotifyDriver {
         } != nil
     }
 
+    private func emptyImportedTable(_ w: Node) -> Bool {
+        // The sidebar also has a table. Only inspect the Imported region in
+        // the main content, and require one actual row made of column headers.
+        guard let main = w.walk(skipRows: true, match: { $0.string("AXSubrole") == "AXLandmarkMain" }),
+              main.walk(skipRows: true, match: {
+                  ["AXTextField","AXSearchField","AXProgressIndicator"].contains($0.role)
+              }) == nil,
+              let region = main.walk(skipRows: true, match: {
+                  $0.string("AXSubrole") == "AXLandmarkRegion" && ["Импортировано","Imported","Imported files"].contains($0.text)
+              }),
+              let grid = region.walk(skipRows: true, match: { $0.role == "AXTable" }),
+              grid.attribute("AXElementBusy") as? Bool == false,
+              grid.attribute("AXARIARowCount") as? Int == 1 else { return false }
+        let rows = grid.list("AXRows"), headers = grid.list("AXColumnHeaderUIElements")
+        guard rows.count == 1, headers.count >= 2 else { return false }
+        let cells = rows[0].children
+        return cells.count == headers.count && zip(cells, headers).allSatisfy { CFEqual($0.el, $1.el) }
+    }
+
+    private func fileCount(_ w: Node, labels: [String]) -> Int? {
+        SpotifyUI.total(labels, emptyTable: emptyImportedTable(w))
+    }
+
     func library() async throws -> Int {
         try ready()
         guard let w = window, panel() == nil, w.button(selectButtons) == nil else {
@@ -358,19 +397,25 @@ final class SpotifyDriver {
             }
             try entry.press()
         }
-        return try await wait("Откройте в Spotify «Добавленные файлы» без поиска и фильтров.") {
-            guard let w = self.window, self.page(w), w.button(self.importButtons) != nil else { return nil }
-            let texts = w.labels(skipRows: true)
-            return SpotifyUI.total(texts)
+        var baseline = ImportBaseline()
+        return try await wait("Не удалось определить число треков в Spotify. Дождитесь загрузки списка и закройте поиск, если он открыт.") {
+            let now = ProcessInfo.processInfo.systemUptime
+            guard let w = self.window, self.page(w), w.button(self.importButtons) != nil else {
+                return baseline.observe(nil, now: now)
+            }
+            return baseline.observe(self.fileCount(w, labels: w.labels(skipRows: true)), now: now)
         }
     }
 
-    func prepare(_ files: [URL]) async throws {
+    func prepare(_ files: [URL], expectedTotal: Int) async throws {
         try ready()
         await focusSpotify()
         guard let dir = files.first?.deletingLastPathComponent(), files.allSatisfy({ $0.deletingLastPathComponent() == dir }),
               SpotifyUI.selectionIsExact(files, files), panel() == nil, let w = window, page(w),
               let start = w.button(importButtons) else { throw Problem("Проверьте раздел «Добавленные файлы» в Spotify.") }
+        if fileCount(w, labels: w.labels(skipRows: true)) != expectedTotal {
+            throw Problem("Список файлов Spotify изменился во время подготовки. Проверьте его перед импортом.")
+        }
         try start.press()
         let pick: Node = try await wait("Не найдена кнопка «Выбрать файлы». Если Spotify показал подсказку, прочитайте её и закройте окно импорта.") {
             self.window?.button(self.selectButtons)
@@ -486,7 +531,8 @@ final class SpotifyDriver {
                 throw Problem("Spotify сообщил об ошибке. Проверьте последнюю партию.")
             }
             let busy = texts.contains { $0.range(of: #"загружается|идёт загрузка|идет загрузка|обрабатывается|обработка|processing|uploading"#, options: [.regularExpression,.caseInsensitive]) != nil }
-            let total = SpotifyUI.total(texts)
+            // A temporarily unmounted list during a refresh is not a deletion.
+            let total = previous == 0 ? self.fileCount(w, labels: texts) : SpotifyUI.total(texts)
             if let total, total != reported, (0...count).contains(total - previous) {
                 reported = total
                 progress(total - previous)

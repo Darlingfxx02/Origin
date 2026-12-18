@@ -200,7 +200,7 @@ final class ImportState: ObservableObject {
             guard folder.resolvingSymlinksInPath().path == folder.path,
                   let files = try? fm.contentsOfDirectory(at:folder,includingPropertiesForKeys:nil,options:.skipsHiddenFiles),
                   let group = ledger.verifiedBatch(files, among: tracks) else { continue }
-            if afterReset { _ = try await driver.library() }
+            if afterReset, try await driver.library() == 0 { return [] }
             let hits = try await driver.visibleMatches(group.map { $0.1 })
             if hits.isEmpty { continue }
             if afterReset {
@@ -297,7 +297,7 @@ final class ImportState: ObservableObject {
                         urls = try await fetcher.receiveBatch(group, in: dir)
                     }
                     status = "Сверяем файлы в окне Spotify…"
-                    try await driver.prepare(urls)
+                    try await driver.prepare(urls, expectedTotal: before)
                     if test {
                         try await driver.discardPreview(group.count)
                         lastTotal = before

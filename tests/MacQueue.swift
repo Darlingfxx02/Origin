@@ -79,6 +79,31 @@ struct Tests {
         precondition(SpotifyUI.total(["2 объекта","•","Использовано часов импорта: 0 из 100"]) == 2)
         precondition(SpotifyUI.total(["1 232 объекта • Использовано часов импорта: 1 из 100"]) == 1232)
         precondition(SpotifyUI.total(["25 треков","Импортировать"]) == nil)
+        // Empty Spotify libraries omit the file count while the quota and
+        // the column header remain. A rounded-down hours quota is not a count.
+        let empty = ["Добавленные файлы", "Использовано часов импорта: 0 из 100", "Импортировать", "Импортировано"]
+        precondition(SpotifyUI.total(empty) == nil)
+        precondition(SpotifyUI.total(empty, emptyTable: true) == 0)
+        precondition(SpotifyUI.total(["0 of 100 import hours used"]) == nil)
+        precondition(SpotifyUI.total(["12 of 100 import hours used"], emptyTable: true) == 0)
+        precondition(SpotifyUI.total(["1 item", "0 of 100 import hours used"], emptyTable: true) == 1)
+        precondition(SpotifyUI.total(["13 объектов"] + empty, emptyTable: true) == 13)
+        precondition(SpotifyUI.total(["Импортировать"], emptyTable: true) == nil)
+        precondition(SpotifyUI.total(empty + ["Загрузка…"], emptyTable: true) == nil)
+        precondition(SpotifyUI.total(empty + ["Failed to load"], emptyTable: true) == nil)
+        var baseline = ImportBaseline()
+        precondition(baseline.observe(0, now: 0) == nil)
+        precondition(baseline.observe(0, now: 0.9) == nil)
+        precondition(baseline.observe(nil, now: 1.1) == nil)
+        precondition(baseline.observe(0, now: 1.5) == nil)
+        precondition(baseline.observe(13, now: 1.8) == 13)
+        precondition(baseline.observe(0, now: 3) == nil)
+        precondition(baseline.observe(0, now: 4.3) == 0)
+        var firstUpload = ImportProgress(previous: 0, count: 10)
+        for (i,total) in [0,0,1,6,10,10,10].enumerated() {
+            let added = try firstUpload.observe(total, busy: false, now: Double(i*2))
+            precondition(added == (i == 6 ? 10 : nil))
+        }
         // First ten sent at 2, only nine arrived. Do not retry, or require 12 for the next group.
         var receipt = ImportProgress(previous:2,count:10)
         func observe(_ n:Int?, _ now:Double, _ busy:Bool = false) -> Int? {
