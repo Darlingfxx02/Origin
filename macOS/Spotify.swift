@@ -1,0 +1,331 @@
+import AppKit
+import ApplicationServices
+
+func normalized(_ text: String) -> String {
+    text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+}
+
+enum SpotifyUI {
+    static func total(_ labels: [String]) -> Int? {
+        for i in labels.indices where labels[i].lowercased().contains("импорт") || labels[i].lowercased().contains("import") {
+            if let count = counter(labels[i]) { return count }
+            for offset in [1,2,3] where i >= offset {
+                let part = normalized(labels[i-offset])
+                if part.range(of: #"^[\d ]+ (объект[а-я]*|трек[а-я]*|файл[а-я]*|items?|files?|tracks?)\b"#, options: [.regularExpression,.caseInsensitive]) != nil,
+                   let count = counter(part + " • " + labels[i]) { return count }
+            }
+        }
+        return nil
+    }
+    static func counter(_ text: String) -> Int? {
+        let value = normalized(text).lowercased()
+        guard value.contains("часов импорта") || value.contains("import hours") || value.contains("hours of import")
+            || value.contains("час") && value.contains("импорт") else { return nil }
+        return Int(value.prefix(while: { $0.isNumber || $0 == " " }).filter(\.isNumber))
+    }
+    static func selectionIsExact(_ rows: [URL], _ expected: [URL]) -> Bool {
+        func paths(_ list: [URL]) -> Set<String> {
+            Set(list.filter(\.isFileURL).map { $0.standardizedFileURL.resolvingSymlinksInPath().path })
+        }
+        let wanted = paths(expected)
+        return (1...BatchPlan.limit).contains(expected.count) && rows.count == expected.count &&
+            wanted.count == expected.count && paths(rows) == wanted
+    }
+    static func matchesReview(_ texts: [String], count: Int) -> Bool {
+        let lines = Set(texts.map(normalized))
+        guard (1...BatchPlan.limit).contains(count),
+              !lines.isDisjoint(with: ["Импорт в медиатеку","Import to Your Library","Import to Library"]),
+              !lines.isDisjoint(with: ["Импортировать", "Import"]) else { return false }
+        let counters = lines.filter { $0.range(of: #"^\d+ (из|of) \d+$"#, options: .regularExpression) != nil }
+        return counters.count == 1 && (counters.contains("1 из \(count)") || counters.contains("1 of \(count)"))
+    }
+}
+
+struct Node {
+    let el: AXUIElement
+    func attribute(_ name: String) -> CFTypeRef? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, name as CFString, &value) == .success else { return nil }
+        return value
+    }
+    func string(_ name: String) -> String { (attribute(name) as? String) ?? "" }
+    var role: String { string("AXRole") }
+    var identifier: String { string("AXIdentifier") }
+    var text: String {
+        for field in ["AXTitle","AXDescription","AXValue","AXHelp"] {
+            let value = normalized(string(field))
+            if !value.isEmpty { return value }
+        }
+        return ""
+    }
+    func list(_ name: String) -> [Node] { (attribute(name) as? [AXUIElement] ?? []).map(Node.init) }
+    var children: [Node] { list("AXChildren") }
+    var enabled: Bool { attribute("AXEnabled") as? Bool != false }
+    var file: URL? {
+        if let url = attribute("AXURL") as? URL { return url }
+        let s = string("AXURL")
+        return s.hasPrefix("file:") ? URL(string: s) : nil
+    }
+    func set(_ key: String, _ value: CFTypeRef) -> Bool {
+        AXUIElementSetAttributeValue(el,key as CFString,value) == .success
+    }
+    func press() throws {
+        try Task.checkCancellation()
+        guard enabled else { throw Problem("Кнопка «\(text)» сейчас недоступна.") }
+        let result = AXUIElementPerformAction(el, "AXPress" as CFString)
+        // A modal panel can prevent a synchronous reply. Always verify the next state; never press twice.
+        guard result == .success || result == .cannotComplete else { throw Problem("Spotify не принял нажатие «\(text)».") }
+    }
+    func walk(skipRows: Bool = false, limit: Int = 2400, match: (Node) -> Bool) -> Node? {
+        var stack = [self], left = limit
+        while let item = stack.popLast(), left > 0, !Task.isCancelled {
+            left -= 1
+            if match(item) { return item }
+            if skipRows && item.role == "AXRow" { continue }
+            stack.append(contentsOf: item.children.reversed())
+        }
+        return nil
+    }
+    func button(_ labels: [String]) -> Node? {
+        walk(skipRows: true) { $0.role == "AXButton" && labels.contains($0.text) && $0.enabled }
+    }
+    func named(_ name: String) -> Node? { walk { $0.identifier == name } }
+    func audioURL() -> URL? { walk(limit: 35) { $0.file != nil }?.file }
+    // macOS may add a non-file grouping row (for example "Today") to AXRows.
+    func fileRows() -> [Node] { list("AXRows").filter { $0.audioURL() != nil } }
+    func labels(skipRows: Bool = false) -> [String] {
+        var result = [String]()
+        _ = walk(skipRows: skipRows) { node in
+            if ["AXStaticText","AXHeading","AXButton","AXGroup","AXRow","AXProgressIndicator","AXDialog"].contains(node.role) {
+                let text = node.text
+                if !text.isEmpty { result.append(text) }
+            }
+            return false
+        }
+        return result
+    }
+}
+
+final class SpotifyDriver {
+    private let app: Node
+    private let process: NSRunningApplication
+    private let importButtons = ["Импортировать", "Import"]
+    private let selectButtons = ["Выбрать файлы", "Select files", "Select Files"]
+    private let pageNames = ["Добавленные файлы", "Local Files"]
+    private let pid: pid_t
+
+    init() throws {
+        guard AXIsProcessTrusted() else {
+            throw Problem("Разрешите Origin управлять интерфейсом Mac в разделе «Универсальный доступ», затем повторите.")
+        }
+        let clients = NSRunningApplication.runningApplications(withBundleIdentifier: "com.spotify.client")
+        guard clients.count == 1, let spotify = clients.first else {
+            throw Problem("Откройте Spotify на Mac и войдите в аккаунт.")
+        }
+        process = spotify
+        pid = spotify.processIdentifier
+        app = Node(el: AXUIElementCreateApplication(pid))
+        AXUIElementSetMessagingTimeout(app.el, 2)
+    }
+
+    private func ready() throws {
+        try Task.checkCancellation()
+        if process.isTerminated || !AXIsProcessTrusted() { throw Problem("Нет доступа к окну Spotify.") }
+    }
+    private var windows: [Node] {
+        var result = app.list("AXWindows")
+        for key in ["AXMainWindow", "AXFocusedWindow"] {
+            if let value = app.attribute(key), CFGetTypeID(value) == AXUIElementGetTypeID(),
+               !result.contains(where: { CFEqual($0.el, value) }) {
+                result.append(Node(el: value as! AXUIElement))
+            }
+        }
+        return result
+    }
+    private var window: Node? {
+        let all = windows.filter { $0.role == "AXWindow" }
+        return all.first { $0.attribute("AXMain") as? Bool == true } ?? all.first
+    }
+    private func panel() -> Node? {
+        for w in windows {
+            if w.identifier == "open-panel" { return w }
+            if let sheet = w.list("AXSheets").first(where: { $0.identifier == "open-panel" }) { return sheet }
+            if let sheet = w.walk(skipRows: true, limit: 75, match: { $0.identifier == "open-panel" }) { return sheet }
+        }
+        return nil
+    }
+    private func wait<T>(_ error: String, seconds: Double = 14, interval: UInt64 = 220,
+                         _ condition: () throws -> T?) async throws -> T {
+        let until = ProcessInfo.processInfo.systemUptime + seconds
+        repeat {
+            try ready()
+            if let result = try condition() { return result }
+            try await Task.sleep(nanoseconds: interval * 1_000_000)
+        } while ProcessInfo.processInfo.systemUptime < until
+        throw Problem(error)
+    }
+    // Only the Spotify file dialog receives keyboard events, never the system-wide event stream.
+    private func panelKey(_ code: CGKeyCode, flags: CGEventFlags = [], character: UniChar? = nil) throws {
+        try ready()
+        guard panel() != nil || (code == 36 && windows.contains { $0.identifier == "GoToWindow" }) else {
+            throw Problem("Окно выбора файлов Spotify закрыто.")
+        }
+        for down in [true, false] {
+            guard let event = CGEvent(keyboardEventSource: CGEventSource(stateID: .combinedSessionState), virtualKey: code, keyDown: down)
+            else { throw Problem("Не удалось управлять выбором файлов.") }
+            event.flags = flags
+            if var symbol = character { event.keyboardSetUnicodeString(stringLength: 1, unicodeString: &symbol) }
+            event.postToPid(pid)
+            if down { Thread.sleep(forTimeInterval: 0.045) }
+        }
+    }
+    private func locationField() -> Node? {
+        let all = windows
+        if let sheet = all.first(where: { $0.identifier == "GoToWindow" }) { return sheet.named("PathTextField") }
+        for w in all where w.identifier == "open-panel" {
+            if let field = w.named("PathTextField") { return field }
+        }
+        return panel()?.named("PathTextField")
+    }
+
+    @MainActor private func focusSpotify() {
+        if !process.isActive {
+            if NSApp.isActive { NSApp.yieldActivation(to: process) }
+            process.activate(options: [])
+        }
+    }
+
+    private func page(_ w: Node) -> Bool {
+        w.walk(skipRows: true) { n in
+            (n.role == "AXHeading" || n.role == "AXStaticText") && pageNames.contains(n.text)
+        } != nil
+    }
+
+    func library() async throws -> Int {
+        try ready()
+        guard let w = window, panel() == nil, w.button(selectButtons) == nil else {
+            throw Problem("Закройте открытый диалог Spotify и повторите.")
+        }
+        if !page(w) {
+            guard let entry = w.walk(skipRows: true, match: { n in
+                n.role == "AXRow" && pageNames.contains(where: { n.text == $0 || n.text.hasPrefix($0+" ") })
+            }) else {
+                throw Problem("Откройте «Добавленные файлы» в Spotify и повторите. Для первого импорта пройдите подсказку «Создать» → «Импорт в медиатеку».")
+            }
+            try entry.press()
+        }
+        return try await wait("Откройте в Spotify «Добавленные файлы» без поиска и фильтров.") {
+            guard let w = self.window, self.page(w), w.button(self.importButtons) != nil else { return nil }
+            let texts = w.labels(skipRows: true)
+            return SpotifyUI.total(texts)
+        }
+    }
+
+    func prepare(_ files: [URL], prompt: @MainActor () -> Void) async throws {
+        try ready()
+        await focusSpotify()
+        guard let dir = files.first?.deletingLastPathComponent(), files.allSatisfy({ $0.deletingLastPathComponent() == dir }),
+              SpotifyUI.selectionIsExact(files, files), panel() == nil, let w = window, page(w),
+              let start = w.button(importButtons) else { throw Problem("Проверьте раздел «Добавленные файлы» в Spotify.") }
+        try start.press()
+        let pick: Node = try await wait("Не найдена кнопка «Выбрать файлы». Если Spotify показал подсказку, прочитайте её и закройте окно импорта.") {
+            self.window?.button(self.selectButtons)
+        }
+        try pick.press()
+        let _: Node = try await wait("Spotify не показал системный диалог.") {
+            guard let panel = self.panel(), panel.named("OKButton") != nil else { return nil }
+            return panel
+        }
+        try await Task.sleep(nanoseconds: 650_000_000)
+        try panelKey(44, character: 47) // "/" brings up Go to Folder independent of keyboard layout.
+        var field = try? await wait("", seconds: 2.5) { self.locationField() }
+        if field == nil && locationField() == nil {
+            try panelKey(5, flags: [.maskCommand,.maskShift])
+            field = try? await wait("", seconds: 2.5) { self.locationField() }
+        }
+        if field == nil {
+            try ready()
+            await prompt()
+        }
+        let path: Node
+        if let field { path = field }
+        else {
+            path = try await wait("Не открылась строка перехода к папке. Закройте окно выбора и повторите.",seconds: 60) { self.locationField() }
+        }
+        let target = dir.path + "/"
+        guard path.set("AXValue", target as CFString), path.string("AXValue") == target
+        else { throw Problem("Не удалось выбрать временное расположение.") }
+        try await Task.sleep(nanoseconds: 650_000_000)
+        guard path.string("AXValue") == target else { throw Problem("Адрес папки изменился.") }
+        try panelKey(36, character: 13) // Return
+        let table: Node = try await wait("Файлы не найдены в окне Spotify. Для выбора включите вид списком.") {
+            self.panel()?.walk { node in
+                guard ["AXOutline","AXTable"].contains(node.role) else { return false }
+                return SpotifyUI.selectionIsExact(node.list("AXRows").compactMap { $0.audioURL() }, files)
+            }
+        }
+        let rows = table.fileRows()
+        guard SpotifyUI.selectionIsExact(rows.compactMap { $0.audioURL() }, files) else {
+            throw Problem("Во время выбора изменился список файлов.")
+        }
+        _ = table.set("AXSelectedRows", rows.map(\.el) as CFArray)
+        try await Task.sleep(nanoseconds: 250_000_000)
+        if !SpotifyUI.selectionIsExact(table.list("AXSelectedRows").compactMap({ $0.audioURL() }), files) {
+            for row in rows { _ = row.set("AXSelected", kCFBooleanTrue) }
+            if table.list("AXSelectedRows").count != files.count {
+                _ = table.set("AXFocused", kCFBooleanTrue)
+                try panelKey(0, flags: [.maskCommand])
+            }
+        }
+        let _: Bool = try await wait("Выделение не совпадает с партией. Файлы не отправлены.", seconds: 4) {
+            let chosen = table.list("AXSelectedRows")
+            return chosen.count == files.count && SpotifyUI.selectionIsExact(chosen.compactMap { $0.audioURL() }, files) ? true : nil
+        }
+        guard let open = panel()?.named("OKButton"), ["Открыть","Open"].contains(open.text),
+              SpotifyUI.selectionIsExact(table.list("AXSelectedRows").compactMap({ $0.audioURL() }), files)
+        else { throw Problem("Выбор изменился перед открытием.") }
+        try open.press()
+        let _: Node = try await review(files.count)
+    }
+
+    private func review(_ count: Int) async throws -> Node {
+        try await wait("Состав очереди в Spotify не подтверждён. Проверьте окно импорта.", seconds: 35) {
+            guard let w = self.window, self.panel() == nil, let submit = w.button(self.importButtons),
+                  SpotifyUI.matchesReview(w.labels(skipRows: true), count: count) else { return nil }
+            return submit
+        }
+    }
+
+    func discardPreview(_ count: Int) async throws {
+        _ = try await review(count)
+        guard let close = window?.button(["Закрыть","Close"]) else { throw Problem("Закройте предпросмотр в Spotify.") }
+        try close.press()
+        let _: Bool = try await wait("Не удалось закрыть предпросмотр.") {
+            guard let w = self.window, self.page(w), w.button(self.importButtons) != nil else { return nil }
+            return true
+        }
+    }
+
+    func send(_ count: Int, previous: Int, checkpoint: () async throws -> Void) async throws {
+        let button = try await review(count)
+        try await checkpoint()
+        try ready()
+        try button.press()
+        var settled = 0
+        let _: Bool = try await wait("Spotify не подтвердил новую партию. Сверьте «Добавленные файлы» перед продолжением.",
+                                      seconds: 1200, interval: 2000) {
+            guard let w = self.window, self.page(w), w.button(self.importButtons) != nil else { return nil }
+            let texts = w.labels()
+            if texts.contains(where: { $0.range(of: #"не удалось импортировать|ошибка импорта|сбой импорта|не удалось загрузить|import failed|upload failed|couldn.t import"#, options: [.regularExpression,.caseInsensitive]) != nil }) {
+                throw Problem("Spotify сообщил об ошибке. Проверьте последнюю партию.")
+            }
+            guard let now = SpotifyUI.total(texts), now == previous + count else {
+                settled = 0
+                return nil
+            }
+            let busy = texts.contains { $0.range(of: #"загружается|идёт загрузка|идет загрузка|обрабатывается|обработка|processing|uploading"#, options: [.regularExpression,.caseInsensitive]) != nil }
+            settled = busy ? 0 : settled + 1
+            return settled >= 3 ? true : nil
+        }
+    }
+}

@@ -1,0 +1,166 @@
+using System;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Diagnostics;
+using System.Net.Http;
+using System.Collections.Generic;
+using System.Security.Cryptography;
+using System.Web.Script.Serialization;
+
+namespace Origin {
+    // Only the parent process's anonymous pipes carry actions and metadata.
+    internal static class Platform {
+        sealed class Query {
+            public int index {get;set;}
+            public string title {get;set;}
+            public string artist {get;set;}
+        }
+        sealed class Command {
+            public string cmd {get;set;}
+            public string link {get;set;}
+            public bool scroll {get;set;}
+            public string identity {get;set;}
+            public string[] ids {get;set;}
+            public Query[] queries {get;set;}
+        }
+        static readonly object gate = new object();
+        static JavaScriptSerializer Json() {return new JavaScriptSerializer {MaxJsonLength=64*1024*1024};}
+        static MusicLibrary reader;
+        static string readerId;
+        static CancellationTokenSource active;
+        static string[] installed, installedIds;
+        static readonly string folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyMusic), "Origin");
+        static void Send(object message) {
+            lock(gate) { Console.WriteLine(Json().Serialize(message));Console.Out.Flush(); }
+        }
+        static object[] Songs(IEnumerable<Song> tracks) {
+            return tracks.Select(s=>new {id=s.Id??"",title=s.Title??"",artist=s.Artist??"",album=s.Album??"",ms=s.Ms}).ToArray();
+        }
+        sealed class ProgressSink : IProgress<string> {
+            public void Report(string text) { Send(new {kind="progress",text=text}); }
+        }
+        static string Hash(string id) {
+            using(var h=SHA256.Create()) return BitConverter.ToString(h.ComputeHash(Encoding.UTF8.GetBytes(id))).Replace("-","").ToLowerInvariant();
+        }
+        static async Task Perform(Command q, CancellationToken c) {
+            var ids=q.ids??new string[0];
+            switch(q.cmd) {
+            case "forget": if(reader!=null) reader.Dispose(); reader=null; readerId=null; return;
+            case "detect":
+                Send(new {kind="devices",yandex=LocalMusic.State(true),spotify=LocalMusic.State(false),trusted=true});return;
+            case "folder":
+                if(!Directory.Exists(folder)) throw new IOException("Сначала установите треки.");
+                Process.Start(new ProcessStartInfo(folder){UseShellExecute=true});return;
+            case "playlist":
+                using(var api=new MusicLibrary()) {
+                    var tracks=await api.Playlist(q.link,c);
+                    if(tracks.Count==0) throw new IOException("В плейлисте нет доступных треков.");
+                    c.ThrowIfCancellationRequested();
+                    Send(new {kind="source",songs=Songs(tracks),expected=api.SourceCount});
+                }
+                return;
+            case "yandex": case "spotify":
+                bool ya=q.cmd=="yandex";
+                IntPtr handle=LocalMusic.Handle(ya);
+                if(handle==IntPtr.Zero) throw new IOException("Откройте приложение и список любимых треков.");
+                var seen=new HashSet<string>();
+                int stale=0;
+                for(int i=0;i<600;i++){
+                    bool moved;
+                    var items=LocalMusic.Read(handle,ya,q.scroll,c,out moved).Where(t=>seen.Add(t.Unique)).ToArray();
+                    stale=items.Length==0?stale+1:0;
+                    if(items.Length>0) Send(new {kind=q.cmd,songs=Songs(items)});
+                    if(moved && stale>=3) break;
+                    await Task.Delay(850,c);
+                }
+                return;
+            case "login":
+                var session=new MusicLibrary();
+                try {
+                    var account=await session.Login(false,c);
+                    var id=account.account_id??account.id;
+                    if(!String.IsNullOrEmpty(q.identity) && q.identity!=Hash(id)) throw new IOException("Войдите в тот же аккаунт Spotify.");
+                    var likes=await session.Likes((n,total)=>Send(new {kind="progress",text="Spotify · "+n+" из "+total+" лайков"}),c);
+                    c.ThrowIfCancellationRequested();
+                    if(reader!=null) reader.Dispose();
+                    reader=session; readerId=id;
+                    Send(new {kind="library",songs=Songs(likes),identity=Hash(id),account=account.display_name??"Spotify"});
+                } finally { if(reader!=session)session.Dispose(); }
+                return;
+            case "search":
+                if(reader==null || q.identity!=Hash(readerId)) throw new IOException("Повторите вход в Spotify.");
+                foreach(var t in q.queries) {
+                    var options=await reader.Search(new Song{Title=t.title,Artist=t.artist},c);
+                    Send(new {kind="result",index=t.index,songs=Songs(options)});
+                    await Task.Delay(155,c);
+                }
+                return;
+            case "save": case "remove": case "restore":
+                if(reader==null || q.identity!=Hash(readerId)) throw new IOException("Повторите сверку в Spotify.");
+                using(var editor=new MusicLibrary()) {
+                    await editor.Login(true,c);
+                    await editor.Save(ids,readerId,batch=>Send(new {kind="receipt",ids=batch}),c,q.cmd=="remove");
+                }
+                return;
+            case "import":
+                if(!Path.IsPathRooted(folder) || ids.Length==0) throw new IOException("Проверьте папку «Музыка» и очередь.");
+                var catalog=Catalog.Load().rows.ToDictionary(t=>t.id);
+                if(ids.Any(id=>!catalog.ContainsKey(id)) || ids.Select(id=>catalog[id].oid).Distinct().Count()!=ids.Length)
+                    throw new IOException("Проверьте состав очереди.");
+                Directory.CreateDirectory(folder);
+                if((File.GetAttributes(folder)&FileAttributes.ReparsePoint)!=0)
+                    throw new IOException("Для установки нужна обычная папка «Музыка / Origin».");
+                installed=null; installedIds=null;
+                var files=new List<string>();
+                using(var http=new HttpClient(new HttpClientHandler {AllowAutoRedirect=false,UseCookies=false,UseDefaultCredentials=false})) {
+                    http.DefaultRequestHeaders.UserAgent.ParseAdd("Origin/0.4");
+                    foreach(var id in ids) {
+                        c.ThrowIfCancellationRequested();
+                        var song=catalog[id];
+                        Send(new {kind="progress",text="Проверяем файл «"+song.title+"»…"});
+                        files.Add(await song.Install(folder,http,c));
+                        Send(new {kind="count",n=files.Count});
+                    }
+                }
+                installed=files.ToArray();installedIds=ids;
+                Send(new {kind="installed",ids=ids});return;
+            case "cloud":
+                if(installed==null || !ids.SequenceEqual(installedIds)) throw new IOException("Сначала установите выбранные файлы.");
+                var batchFiles=installed;
+                installed=null;
+                await Spotify.Present(batchFiles,new ProgressSink(),c);
+                Send(new {kind="received",ids=ids});return;
+            default: throw new IOException("Неизвестная команда.");
+            }
+        }
+        static async Task Run(Command q,CancellationTokenSource current) {
+            try { await Perform(q,current.Token); }
+            catch(Exception e) {Send(new {kind="error",text=current.IsCancellationRequested?"Остановлено":e.Message});}
+            finally {
+                lock(gate) {current.Dispose();active=null;Send(new {kind="done"});}
+            }
+        }
+        public static void Main() {
+            if(!Console.IsInputRedirected || !Console.IsOutputRedirected) return;
+            Console.InputEncoding=new UTF8Encoding(false);
+            Console.OutputEncoding=new UTF8Encoding(false);
+            string line;
+            Task job=null;
+            while((line=Console.ReadLine())!=null) {
+                var cmd=Json().Deserialize<Command>(line);
+                lock(gate) {
+                    if(cmd.cmd=="cancel"){if(active!=null)active.Cancel();continue;}
+                    if(active!=null) continue;
+                    var current=new CancellationTokenSource();active=current;
+                    job=Task.Run(()=>Run(cmd,current));
+                }
+            }
+            lock(gate){if(active!=null)active.Cancel();}
+            if(job!=null)job.Wait(3000);
+            if(reader!=null)reader.Dispose();
+        }
+    }
+}

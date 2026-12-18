@@ -1,0 +1,22 @@
+# Run in a VS Developer PowerShell (x64) with the Windows SDK on PATH.
+$ErrorActionPreference = 'Stop'
+if ($env:VITE_SPOTIFY_CLIENT_ID -cnotmatch '^[A-Za-z0-9]{32}$') { throw 'Set the public VITE_SPOTIFY_CLIENT_ID.' }
+Push-Location $PSScriptRoot
+try {
+    New-Item -ItemType Directory -Force -Path generated,dist | Out-Null
+    $work = Join-Path ([System.IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
+    New-Item -ItemType Directory -Path $work | Out-Null
+    try {
+        Copy-Item ..\windows\Queue.cs,..\windows\MusicLibrary.cs,..\windows\Spotify.cs,..\windows\LocalMusic.cs,platform\Windows.cs,..\catalog\replacements.json -Destination $work
+        [IO.File]::WriteAllText((Join-Path $work 'client.txt'),$env:VITE_SPOTIFY_CLIENT_ID,[Text.Encoding]::ASCII)
+        Push-Location $work
+        try { & "$PSScriptRoot\platform\windows.ps1" } finally { Pop-Location }
+        Copy-Item "$work\OriginKit.exe" generated\ -Force
+    } finally { Remove-Item -LiteralPath $work -Recurse -Force }
+    cargo test --release --locked --target x86_64-pc-windows-msvc
+    if ($LASTEXITCODE) {throw 'Rust tests failed'}
+    cargo build --release --locked --target x86_64-pc-windows-msvc
+    if ($LASTEXITCODE) {throw 'Rust build failed'}
+    Copy-Item target\x86_64-pc-windows-msvc\release\Origin.exe dist\Origin-Windows.exe -Force
+    Get-FileHash dist\Origin-Windows.exe
+} finally { Pop-Location }

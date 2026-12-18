@@ -1,0 +1,13 @@
+.DS_Store
+.env
+.env.*
+client.txt
+*.log
+*.pdb
+*.dylib
+*.exe
+*.zip
+*.mp3
+target/
+dist/
+generated/

@@ -1,0 +1,136 @@
+use crate::{bridge::Bridge, music::*, state::*};
+use egui::vec2;
+use egui_kittest::{kittest::Queryable, Harness};
+#[test]
+fn desktop_flow() {
+    let dir = std::env::var("ORIGIN_PREVIEW").ok();
+    let builder = Harness::builder().with_size(vec2(1120., 760.));
+    let mut h = if dir.is_some() {
+        builder.wgpu()
+    } else {
+        builder
+    }
+    .build_state(
+        |ctx, app: &mut Option<App>| {
+            if let Some(app) = app {
+                app.draw(ctx)
+            } else {
+                *app = Some(App::new(ctx, Bridge::offline()));
+                ctx.request_repaint()
+            }
+        },
+        None,
+    );
+    macro_rules! app {
+        () => {
+            h.state_mut().as_mut().unwrap()
+        };
+    }
+    macro_rules! shot {
+        ($name:expr) => {{
+            h.run_steps(4);
+            if let Some(dir) = &dir {
+                h.render()
+                    .unwrap()
+                    .save(format!("{dir}/{}.png", $name))
+                    .unwrap()
+            }
+        }};
+    }
+    shot!("catalog");
+    let ix = app!().featured[0];
+    let name = app!().library.rows[ix].title.clone();
+    h.get_by_label(&format!("{name} · В очередь")).click();
+    h.run_steps(5);
+    assert_eq!(app!().queue.tracks, [ix]);
+    h.get_by_label("Очередь").click();
+    shot!("queue");
+    assert_eq!(app!().page, Page::Queue);
+
+    h.get_by_label("Лайки Spotify").click();
+    shot!("likes");
+    assert_eq!(app!().page, Page::Likes);
+    h.get_by_label("Из Яндекс Музыки").click();
+    app!().spotify = "Запущен".into();
+    app!().yandex = "Запущена".into();
+    shot!("yandex");
+    assert_eq!(app!().page, Page::Transfer);
+    h.set_size(vec2(920., 646.));
+    {
+        let a = app!();
+        for &i in &a.featured {
+            let t = &a.library.rows[i];
+            let s = Song {
+                id: t.id.clone(),
+                artist: t.artist.clone(),
+                title: t.title.clone(),
+                album: t.album.clone(),
+                ms: t.ms,
+            };
+            a.transfer.rows.push(a.library.transfer(s, true));
+        }
+    }
+    shot!("transfer");
+    app!().popup = Some(Dialog::Choose(0));
+    shot!("versions");
+    app!().popup = None;
+    app!().navigate(Page::Settings);
+    shot!("settings");
+    app!().navigate(Page::Catalog);
+    shot!("small");
+    app!().popup = Some(Dialog::Code);
+    shot!("code");
+    app!().popup = None;
+    app!().query = "CHILL".into();
+    shot!("search");
+}
+#[test]
+fn cleanup_requires_explicit_review() {
+    let mut q = Queue {
+        tracks: vec![0, 1, 2],
+        ..Default::default()
+    };
+    let id = "A".repeat(22);
+    q.previous.insert(0, id.clone());
+    q.previous.insert(1, "B".repeat(22));
+    q.received.extend([0, 2]);
+    assert!(q.removal().is_empty());
+    q.cleanup = true;
+    q.checked.extend([0, 1, 2]);
+    assert!(q.removal().is_empty());
+    q.skipped.insert(1);
+    assert_eq!(q.removal(), [id.clone()]);
+    q.blocked = true;
+    assert!(q.removal().is_empty());
+    q.blocked = false;
+    q.removed.insert(id);
+    assert!(q.removal().is_empty());
+}
+#[test]
+fn migrate_exact_and_ambiguous() {
+    let lib = Library::load();
+    let t = &lib.rows[0];
+    let s = Song {
+        title: t.title.clone(),
+        artist: t.artist.clone(),
+        id: t.id.clone(),
+        ..Default::default()
+    };
+    let mut row = lib.transfer(s.clone(), true);
+    assert_eq!(row.pick, Pick::File);
+    let first = Song {
+        id: "A".repeat(22),
+        ..s.clone()
+    };
+    let second = Song {
+        id: "B".repeat(22),
+        ..s
+    };
+    row.resolve(vec![first.clone(), second], &Default::default(), false);
+    assert!(row.review());
+    row.resolve(vec![first.clone()], &Default::default(), false);
+    assert_eq!(row.selection().unwrap().id, first.id);
+    row.choose(&[first.id].into_iter().collect(), false);
+    assert!(row.known);
+    assert_eq!(row.pick, Pick::Skip);
+}
