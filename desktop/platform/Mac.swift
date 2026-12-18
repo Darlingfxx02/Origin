@@ -139,6 +139,9 @@ private typealias Object = [String: Any]
                 guard !ids.isEmpty && tracks.count == ids.count && tracks.allSatisfy({seen.insert($0.oid).inserted})
                 else { throw Problem("Проверьте состав очереди.") }
                 importer.tracks = tracks.filter { !prior.contains($0.oid) }
+                if !importer.blocked && prior.isEmpty && !identity.isEmpty {
+                    recovered = try await importer.recoverCachedBatch(importer.tracks, using: SpotifyDriver(), afterReset: true)
+                }
                 emit(["kind":"skipped","ids":tracks.filter {prior.contains($0.oid)}.map(\.id)])
             }
             if !importer.blocked && (test || !importer.tracks.isEmpty) {
@@ -151,7 +154,7 @@ private typealias Object = [String: Any]
                 emit(["kind":"unconfirmed","ids":Array(importer.unconfirmed)])
             }
             if importer.blocked {
-                if !test, !Task.isCancelled, let driver = try? SpotifyDriver() {
+                if !test, recovered.isEmpty, !Task.isCancelled, let driver = try? SpotifyDriver() {
                     recovered = (try? await importer.recoverCachedBatch(importer.tracks,using:driver)) ?? []
                 }
                 let pending = Set(importer.ledger.uncertain).subtracting(recovered.map(\.oid))

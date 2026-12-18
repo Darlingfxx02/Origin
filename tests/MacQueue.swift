@@ -55,6 +55,27 @@ struct Tests {
         precondition(!SpotifyUI.selectionIsExact([path,path],[path]))
         precondition(!SpotifyUI.selectionIsExact([path],[tmp]))
         precondition(!SpotifyUI.selectionIsExact([],[]))
+        // A remembered picker can have the same basenames in a stale folder.
+        let current = tmp.appendingPathComponent("current", isDirectory: true)
+        try fm.createDirectory(at: current, withIntermediateDirectories: false)
+        let other = try rec.save(bytes, in: current)
+        precondition(!SpotifyUI.selectionIsExact([path], [other]))
+        precondition(!SpotifyUI.selectionIsExact([other, path], [other]))
+        precondition(!SpotifyUI.selectionIsExact([path, path], [path, other]))
+        // Clearing the journal must not turn a filename into proof of a match.
+        let reset = Checkpoint()
+        precondition(reset.verifiedBatch([path], among: [rec])?.first?.0.id == rec.id)
+        precondition(reset.verifiedBatch([path], among: sample) == nil)
+        precondition(reset.verifiedBatch([path, other], among: [rec]) == nil)
+        precondition(reset.verifiedBatch([path, current], among: [rec]) == nil)
+        try bad.write(to: other)
+        precondition(reset.verifiedBatch([other], among: [rec]) == nil)
+        var prepared = journal
+        prepared.preparedHashes = [rec.oid: try Checkpoint.digest(other)]
+        precondition(prepared.verifiedBatch([other], among: [rec])?.count == 1)
+        precondition(prepared.verifiedBatch([path], among: [rec]) == nil)
+        prepared.uncertain = ["different"]
+        precondition(prepared.verifiedBatch([other], among: [rec]) == nil)
         precondition(SpotifyUI.total(["2 объекта","•","Использовано часов импорта: 0 из 100"]) == 2)
         precondition(SpotifyUI.total(["1 232 объекта • Использовано часов импорта: 1 из 100"]) == 1232)
         precondition(SpotifyUI.total(["25 треков","Импортировать"]) == nil)

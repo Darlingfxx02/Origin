@@ -183,33 +183,31 @@ final class ImportState: ObservableObject {
                 "Из Яндекс Музыки · \(tracks.count) треков. Проверьте версии и аккаунт Spotify. Импортируйте только записи, на которые у вас есть права."
         }catch {status=error.localizedDescription}
     }
-    // Resolve only the journal for the account which started this queue. Never
-    // retry old files when the selection, the cached copy or the match is ambiguous.
-    func recoverCachedBatch(_ tracks: [Recording], using driver: SpotifyDriver) async throws -> [Recording] {
-        let byHash = Dictionary(uniqueKeysWithValues: tracks.map { ($0.oid,$0) })
-        let group = ledger.uncertain.compactMap { byHash[$0] }
-        guard !group.isEmpty, group.count == ledger.uncertain.count, group.count <= BatchPlan.limit else { return [] }
+    // An older version could clear the journal after a partial upload. Only
+    // suggest recovery for a reset account with verified files AND visible hits.
+    // No disk or queue changes until the user confirms the existing review.
+    func recoverCachedBatch(_ tracks: [Recording], using driver: SpotifyDriver, afterReset: Bool = false) async throws -> [Recording] {
         let fm = FileManager.default
+        if afterReset {
+            guard identity != nil, fm.fileExists(atPath: journal.path),
+                  ledger.uncertain.isEmpty, ledger.submitted.isEmpty else { return [] }
+        } else if ledger.uncertain.isEmpty { return [] }
         let root = try fm.url(for:.cachesDirectory,in:.userDomainMask,appropriateFor:nil,create:false)
             .appendingPathComponent("app.origin.spotifyimport/Batches",isDirectory:true)
+        guard fm.fileExists(atPath: root.path) else { return [] }
         for folder in try fm.contentsOfDirectory(at:root,includingPropertiesForKeys:nil) where folder.lastPathComponent.hasPrefix("Origin-") {
+            try Task.checkCancellation()
             guard folder.resolvingSymlinksInPath().path == folder.path,
                   let files = try? fm.contentsOfDirectory(at:folder,includingPropertiesForKeys:nil,options:.skipsHiddenFiles),
-                  files.count == group.count else { continue }
-            let selected = group.compactMap { t in
-                files.first { file in
-                    guard file.deletingPathExtension().lastPathComponent.hasSuffix("[\(t.id)]"),
-                          file.resolvingSymlinksInPath().path == file.path,
-                          let size = try? file.resourceValues(forKeys:[.fileSizeKey]).fileSize,
-                          size <= 160 * 1024 * 1024 else { return false }
-                    if let hash = ledger.preparedHashes?[t.oid] { return (try? Checkpoint.digest(file)) == hash }
-                    guard size == t.bytes, let blob = try? Data(contentsOf:file,options:.mappedIfSafe) else { return false }
-                    return (try? t.verify(blob)) == file.pathExtension
-                }
+                  let group = ledger.verifiedBatch(files, among: tracks) else { continue }
+            if afterReset { _ = try await driver.library() }
+            let hits = try await driver.visibleMatches(group.map { $0.1 })
+            if hits.isEmpty { continue }
+            if afterReset {
+                try ledger.beforePress(group.map { $0.0 })
+                blocked = true
             }
-            guard selected.count == group.count else { continue }
-            let hits = try await driver.visibleMatches(selected)
-            return group.indices.filter { hits.contains($0) }.map { group[$0] }
+            return group.indices.filter { hits.contains($0) }.map { group[$0].0 }
         }
         return []
     }
@@ -255,13 +253,19 @@ final class ImportState: ObservableObject {
                 let pending = test ? demos : tracks.filter { !ledger.submitted.contains($0.oid) }
                 if !test { locked = true }
                 let plan = BatchPlan(pending)
-                // The picker remembers the last folder. Keep its parent small and
-                // predictable even when the previous batch was already cleaned up.
+                // Keep a private folder for this run. AppKit can reopen it for
+                // later batches without navigating through the system picker.
                 let batches = try fm.url(for: .cachesDirectory, in: .userDomainMask,
                     appropriateFor: nil, create: true).appendingPathComponent("app.origin.spotifyimport/Batches", isDirectory: true)
                 try fm.createDirectory(at: batches, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
                 guard batches.resolvingSymlinksInPath().standardizedFileURL == batches.standardizedFileURL else {
                     throw Problem("Проверьте папку временных файлов Origin.")
+                }
+                let dir = batches.appendingPathComponent("Origin-" + UUID().uuidString, isDirectory: true)
+                try fm.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+                defer {
+                    // Spotify may still be reading a batch after an ambiguous submit.
+                    if test || ledger.uncertain.isEmpty { try? fm.removeItem(at: dir) }
                 }
                 var lastTotal: Int?
                 for (idx, group) in plan.groups.enumerated() {
@@ -273,13 +277,9 @@ final class ImportState: ObservableObject {
                     if let lastTotal, before != lastTotal {
                         throw Problem("Медиатека изменилась. Проверьте раздел «Добавленные файлы».")
                     }
-                    let dir = batches.appendingPathComponent(
-                        "Origin-" + UUID().uuidString, isDirectory: true)
-                    try fm.createDirectory(
-                        at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-                    defer {
-                        // Do not unlink a file Spotify could still be reading after an ambiguous submit.
-                        if test || ledger.uncertain.isEmpty { try? fm.removeItem(at: dir) }
+                    guard dir.resolvingSymlinksInPath().path == dir.path,
+                          try fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: .skipsHiddenFiles).isEmpty else {
+                        throw Problem("Во временной папке появились другие файлы. Импорт остановлен.")
                     }
                     var urls = [URL]()
                     if test {
@@ -325,6 +325,9 @@ final class ImportState: ObservableObject {
                         unconfirmed.formUnion(group.indices.filter { !confirmed.contains($0) }.map { group[$0].id })
                         complete += confirmed.count
                         lastTotal = before + added
+                    }
+                    if idx + 1 < plan.groups.count {
+                        for file in urls { try fm.removeItem(at: file) }
                     }
                 }
                 if test {

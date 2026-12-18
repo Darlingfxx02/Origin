@@ -101,6 +101,29 @@ struct Checkpoint: Codable {
         SHA256.hash(data: try Data(contentsOf: url, options: .mappedIfSafe))
             .map {String(format:"%02x",$0)}.joined()
     }
+    // A reset journal has no prepared hashes. In that case only the original
+    // catalog blobs can establish which tracks were in an old cache directory.
+    func verifiedBatch(_ files: [URL], among tracks: [Recording]) -> [(Recording,URL)]? {
+        guard (1...BatchPlan.limit).contains(files.count),
+              uncertain.isEmpty || files.count == uncertain.count else { return nil }
+        var result = [(Recording,URL)](), seen = Set<String>()
+        for file in files {
+            let name = file.deletingPathExtension().lastPathComponent
+            guard let t = tracks.first(where: { name.hasSuffix("[\($0.id)]") }),
+                  (uncertain.isEmpty || uncertain.contains(t.oid)), seen.insert(t.oid).inserted,
+                  file.resolvingSymlinksInPath().path == file.path,
+                  let info = try? file.resourceValues(forKeys: [.fileSizeKey,.isRegularFileKey]),
+                  info.isRegularFile == true, let size = info.fileSize, size <= 160 * 1024 * 1024 else { return nil }
+            if !uncertain.isEmpty, let hash = preparedHashes?[t.oid] {
+                guard (try? Self.digest(file)) == hash else { return nil }
+            } else {
+                guard size == t.bytes, let blob = try? Data(contentsOf: file, options: .mappedIfSafe),
+                      (try? t.verify(blob)) == file.pathExtension else { return nil }
+            }
+            result.append((t,file))
+        }
+        return result
+    }
     mutating func beforePress(_ group: [Recording]) throws {
         guard uncertain.isEmpty, group.allSatisfy({ !submitted.contains($0.oid) }) else {
             throw Problem("Эта партия уже передавалась. Сначала сверьте «Добавленные файлы».")
