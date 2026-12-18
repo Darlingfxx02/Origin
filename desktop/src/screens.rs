@@ -860,13 +860,14 @@ impl App {
             ui,
             boxat(right - 148., y, 148., 39.),
             "ArrowClockwise",
-            "Обновить",
+            "Найти заново",
             Secondary,
         ) {
             self.cmd(json!({"cmd":"detect"}), "")
         }
-        self.devices(ui, x, y + 77., w, false);
-        let mut row = y + 190.;
+        self.update_card(ui, boxat(x, y + 64., w, 76.));
+        self.devices(ui, x, y + 155., w, false);
+        let mut row = y + 245.;
         let account = self.session.name.clone();
         for (i, (icon, title, note, name)) in [
             (
@@ -907,7 +908,7 @@ impl App {
             ),
             (
                 "ArrowUpRight",
-                concat!("Origin ", env!("CARGO_PKG_VERSION")),
+                "Страница проекта",
                 "Исходный код и новые версии на GitHub",
                 "GitHub",
             ),
@@ -919,12 +920,12 @@ impl App {
                 continue;
             }
             self.art
-                .icon(ui, icon, boxat(x + 4., row + 19., 25., 25.), SUB, 0);
-            pair(ui, x + 47., row + 32., w - 221., title, note);
-            fill(ui, boxat(x, row + 67., w, 1.), 0, LINE);
+                .icon(ui, icon, boxat(x + 4., row + 16., 25., 25.), SUB, 0);
+            pair(ui, x + 47., row + 28., w - 221., title, note);
+            fill(ui, boxat(x, row + 55., w, 1.), 0, LINE);
             if self.art.btn(
                 ui,
-                boxat(right - 141., row + 13., 141., 36.),
+                boxat(right - 141., row + 10., 141., 36.),
                 "",
                 name,
                 Secondary,
@@ -962,7 +963,7 @@ impl App {
                 }
                 return;
             }
-            row += 73.;
+            row += 58.;
         }
     }
 }

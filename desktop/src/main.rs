@@ -1,14 +1,27 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 mod bridge;
 mod dialogs;
+mod install;
 mod music;
 #[cfg(all(test, target_os = "macos"))]
 mod previews;
 mod screens;
 mod state;
 mod theme;
+mod update;
+mod update_view;
 mod view;
 fn main() -> eframe::Result<()> {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--check-update")
+    {
+        if let Err(e) = update::diagnose() {
+            eprintln!("{e}");
+            std::process::exit(1)
+        }
+        return Ok(());
+    }
     let mut pipe = bridge::Bridge::new();
     if std::env::args().nth(1).as_deref() == Some("--check-public") {
         if let Err(e) = pipe.check(false).and_then(|_| pipe.check(true)) {
@@ -69,6 +82,7 @@ fn main() -> eframe::Result<()> {
         Box::new(move |cc| {
             let mut app = state::App::new(&cc.egui_ctx, pipe);
             app.cmd(serde_json::json!({"cmd":"detect"}), "");
+            app.updates.enable();
             Ok(Box::new(app))
         }),
     )

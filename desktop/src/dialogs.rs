@@ -11,6 +11,12 @@ impl App {
             ""
         };
         let (heading,body,verb)=match d{
+        Update=>{
+            let Some(release)=&self.updates.available else {self.popup=None;return};
+            let dest=if crate::install::relocate(){" Новая версия появится в папке «Программы» вашего пользователя."}else{""};
+            let current=if !self.queue.tracks.is_empty()||!self.transfer.rows.is_empty()||!self.session.uid.is_empty(){" При перезапуске очередь и результаты сверки будут сброшены."}else{""};
+            ("Обновить Origin",format!("Версия {} · {:.1} МБ. Origin скачает обновление с GitHub, проверит файл и перезапустится.{dest}{current}",release.version,release.size_mb()),"Установить")
+        },
         Code=>("Код с сайта","Выберите треки в веб-каталоге и скопируйте код очереди.".into(),"Проверить"),
         Queue=>("Собрать очередь",format!("Треков в новой очереди — {n}. {}Загрузка начнётся только после подтверждения в очереди.",if self.queue.tracks.is_empty(){""}else{"Она заменит текущий список. "}),"Собрать"),
         Import if cfg!(windows)=>("Установить треки",format!("Файлов — {}. Origin скачает их в папку «Музыка / Origin» и проверит каждый файл. Выберите только записи, на которые у вас есть права.",self.queue.tracks.len()),"Установить"),

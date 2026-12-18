@@ -4,6 +4,38 @@ use std::time::Duration;
 
 impl App {
     pub fn draw(&mut self, ctx: &Context) {
+        if self.updates.tick() {
+            self.close = true;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
+        if let Some(percent) = self.updates.progress() {
+            if ctx.input(|i| i.viewport().close_requested()) {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose)
+            }
+            ctx.request_repaint_after(Duration::from_millis(70));
+            CentralPanel::default()
+                .frame(Frame::NONE.fill(BG))
+                .show(ctx, |ui| {
+                    let r = ui.max_rect();
+                    let mut body = child(ui, r, "updating");
+                    body.disable();
+                    let sidebar = if r.width() > 1030. { 213. } else { 194. };
+                    let pad = if r.width() > 1030. { 34. } else { 24. };
+                    self.nav(&mut body, sidebar, r.height());
+                    self.settings(
+                        &mut body,
+                        boxat(
+                            sidebar + pad,
+                            31.,
+                            r.width() - sidebar - pad * 2.,
+                            r.height() - 47.,
+                        ),
+                    );
+                });
+            self.install_progress(ctx, percent);
+            return;
+        }
         self.poll();
         if ctx.input(|i| {
             i.events
@@ -190,6 +222,7 @@ impl App {
                 label(ui, b, &self.queue.tracks.len().to_string(), 11., true, INK);
             }
         }
+        self.update_badge(ui, w, h);
         let y = h - 123.;
         let code = hit(ui, boxat(12., y, w - 24., 43.), "code", "Код с сайта");
         if code.hovered() {

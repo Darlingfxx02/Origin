@@ -26,6 +26,7 @@ pub enum Dialog {
     Reset,
     Forget,
     Close,
+    Update,
     Choose(usize),
 }
 
@@ -120,6 +121,7 @@ impl Queue {
     }
 }
 pub struct App {
+    pub updates: crate::update::Updater,
     pub library: Library,
     pub bridge: Bridge,
     pub page: Page,
@@ -165,6 +167,7 @@ impl App {
         let library = Library::load();
         let featured="78121932 25168291 45239755 83950837 118841489 48592437 93556490 40498606 69125202 27317251 44121115 148716967 119923185".split_whitespace().filter_map(|id|library.ids.get(id).copied()).collect();
         Self {
+            updates: Default::default(),
             library,
             bridge,
             page: Page::Catalog,
@@ -198,7 +201,7 @@ impl App {
         }
     }
     pub fn idle(&self) -> bool {
-        self.busy.is_empty()
+        self.busy.is_empty() && !self.updates.installing()
     }
     pub fn refresh_devices(&mut self) {
         if matches!(self.page, Page::Transfer | Page::Settings)
@@ -429,6 +432,12 @@ impl App {
                 self.transfer = Transfer::default();
                 self.queue = Queue::default();
                 self.cmd(json!({"cmd":"forget"}), "");
+            }
+            Dialog::Update => {
+                if self.idle() && !self.queue.blocked && self.queue.removed.is_empty() {
+                    self.page = Page::Settings;
+                    self.updates.install()
+                }
             }
             Dialog::Close => {
                 self.close = true;
