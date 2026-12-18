@@ -63,7 +63,7 @@ struct Release: Codable {
     let assets: [String:Artifact]
 }
 var assets=[String:Artifact]()
-for name in ["Origin-Mac.zip","Origin-Windows.exe"] {
+for name in ["Origin-Mac.dmg","Origin-Setup.exe","Origin-Mac.zip","Origin-Windows.exe"] {
     let data=try Data(contentsOf:dist.appendingPathComponent(name))
     guard data.count>1024*1024 && data.count<=128*1024*1024 else {fail("Invalid size for \(name)")}
     let hash=SHA256.hash(data:data).map{String(format:"%02x",$0)}.joined()

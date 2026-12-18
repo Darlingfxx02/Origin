@@ -158,8 +158,22 @@ pub fn relocate() -> bool {
     false
 }
 #[cfg(windows)]
-pub fn replace(data: &[u8], _: &Version) -> Result<()> {
-    windows_apply(data, |path| Command::new(path).spawn().is_ok())
+pub fn replace(data: &[u8], version: &Version) -> Result<()> {
+    let exe = std::env::current_exe().map_err(|_| ACCESS)?;
+    windows_apply(data, |path| Command::new(path).spawn().is_ok())?;
+    // Keep Settings → Installed apps in sync. A portable copy has no installer entry.
+    use winreg::{enums::*, RegKey};
+    if let Ok(key) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(
+        r"Software\Microsoft\Windows\CurrentVersion\Uninstall\app.origin.spotifyimport",
+        KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_64KEY,
+    ) {
+        if let Ok(location) = key.get_value::<String, _>("InstallLocation") {
+            if Path::new(&location).join("Origin.exe") == exe {
+                let _ = key.set_value("DisplayVersion", &version.to_string());
+            }
+        }
+    }
+    Ok(())
 }
 #[cfg(windows)]
 fn windows_apply(data: &[u8], launch: impl FnOnce(&Path) -> bool) -> Result<()> {

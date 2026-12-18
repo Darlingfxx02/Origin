@@ -7,10 +7,11 @@ using System.Threading.Tasks;
 using System.Diagnostics;
 using System.Windows.Automation;
 using System.Text.RegularExpressions;
+using System.Runtime.InteropServices;
 
 namespace Origin {
     // Limit automation to the Spotify desktop window and the file picker it opens.
-    // Origin never invokes the final upload button in the Windows client.
+    // Only the explicit cloud action authorizes submission, after an exact preview.
     internal static class Spotify {
         internal static IEnumerable<string[]> Groups(string[] files) {
             for (int i=0; i<files.Length; i+=10) yield return files.Skip(i).Take(10).ToArray();
@@ -27,6 +28,11 @@ namespace Origin {
         static readonly string[] open = {"Импортировать","Import"};
         static readonly string[] choose = {"Выбрать файлы","Select files","Select Files","Choose files"};
         static string Normal(string text) { return Regex.Replace(text.Trim(), @"\s+", " "); }
+        internal static bool MatchesReview(string[] labels,int count) {
+            if(count<1 || count>10 || !labels.Intersect(titles).Any()) return false;
+            var counters=labels.Select(Normal).Where(t=>Regex.IsMatch(t,@"^\d+ (из|of) \d+$")).Distinct().ToArray();
+            return counters.Length==1 && (counters[0]=="1 из "+count || counters[0]=="1 of "+count);
+        }
         internal static int Count(string[] labels) {
             for (int i=0; i<labels.Length; i++) {
                 string text = Normal(String.Join(" ", labels.Skip(i).Take(4)));
@@ -43,6 +49,18 @@ namespace Origin {
         }
         static PropertyCondition Is(AutomationProperty p, object value) { return new PropertyCondition(p,value); }
         static Condition Type(ControlType kind) { return Is(AutomationElement.ControlTypeProperty,kind); }
+        [DllImport("user32.dll")]
+        static extern IntPtr GetLastActivePopup(IntPtr window);
+        static AutomationElement Picker(AutomationElement window, int pid) {
+            var popup=GetLastActivePopup(new IntPtr(window.Current.NativeWindowHandle));
+            if (popup!=IntPtr.Zero && popup.ToInt64()!=window.Current.NativeWindowHandle) {
+                var dialog=AutomationElement.FromHandle(popup);
+                if(dialog.Current.ProcessId==pid && dialog.Current.ClassName=="#32770" &&
+                   !dialog.Current.IsOffscreen) return dialog;
+            }
+            return Find(window,new AndCondition(Is(AutomationElement.ProcessIdProperty,pid),
+                Is(AutomationElement.ClassNameProperty,"#32770"), Is(AutomationElement.IsOffscreenProperty,false)));
+        }
         static AutomationElement Button(AutomationElement root, string[] names) {
             return Find(root, new AndCondition(Type(ControlType.Button),Is(AutomationElement.IsEnabledProperty,true),
                 Is(AutomationElement.IsOffscreenProperty,false),
@@ -70,27 +88,26 @@ namespace Origin {
             throw new InvalidOperationException(failure);
         }
 
-        public static async Task Present(string[] files, IProgress<string> progress, CancellationToken stop) {
+        public static async Task Present(string[] files, IProgress<string> progress, CancellationToken stop, Action submitting=null) {
             const string missing = "Откройте «Добавленные файлы» в Spotify. Если в вашем клиенте нет импорта, используйте локальные файлы.";
             var apps=Process.GetProcessesByName("Spotify").Where(p=>p.MainWindowHandle!=IntPtr.Zero).ToArray();
             if(apps.Length!=1) throw new InvalidOperationException(missing);
             var app=apps[0];
             var window=AutomationElement.FromHandle(app.MainWindowHandle);
-            var pickerQuery = new AndCondition(Is(AutomationElement.ProcessIdProperty,app.Id),Is(AutomationElement.ClassNameProperty,"#32770"));
             int batch=0, expected=-1;
             foreach(var group in Groups(files)) {
                 string input=Paths(group);
                 var labels=Labels(window);
                 int before=Count(labels);
                 if (before<0 || (expected>=0 && expected!=before) || !labels.Intersect(pages).Any() ||
-                    labels.Intersect(titles).Any() || window.FindFirst(TreeScope.Descendants,pickerQuery)!=null ||
+                    labels.Intersect(titles).Any() || Picker(window,app.Id)!=null ||
                     Button(window,choose)!=null) throw new InvalidOperationException(missing);
                 string msg = "Партия " + (++batch) + " из " + ((files.Length+9)/10);
                 progress.Report(msg+" · Выбираем файлы в Spotify…");
                 Press(Button(window,open),stop);
                 var select=await Wait(()=>Button(window,choose),"Закройте подсказку первого импорта в Spotify и повторите.",stop);
                 Press(select,stop);
-                var picker=await Wait(()=>Find(window,pickerQuery),"Не удалось найти системный диалог Spotify.",stop);
+                var picker=await Wait(()=>Picker(window,app.Id),"Не удалось найти системный диалог Spotify.",stop);
                 var target=Find(picker,new AndCondition(Type(ControlType.ComboBox),Is(AutomationElement.AutomationIdProperty,"1148")));
                 var field=target==null ? null : Find(target,Type(ControlType.Edit));
                 var accept=Find(picker,new AndCondition(Type(ControlType.Button),Is(AutomationElement.AutomationIdProperty,"1")));
@@ -103,7 +120,23 @@ namespace Origin {
                 edit.SetValue(input);
                 if(edit.Current.Value!=input || group.Any(x=>!File.Exists(x))) throw new IOException("Список файлов изменился.");
                 Press(accept,stop);
-                progress.Report(msg+" · Проверьте файлы в Spotify ("+group.Length+") и нажмите «Импортировать». Ждём окончания обработки.");
+                if (submitting!=null) {
+                    progress.Report(msg+" · Проверяем предпросмотр в Spotify…");
+                    var submit=await Wait(()=>{
+                        if(Picker(window,app.Id)!=null ||
+                           !MatchesReview(Labels(window),group.Length)) return null;
+                        return Button(window,open);
+                    },"Spotify не подтвердил состав партии. Проверьте предпросмотр.",stop,35);
+                    if(!MatchesReview(Labels(window),group.Length) || submit.Current.ProcessId!=app.Id ||
+                       !submit.Current.IsEnabled || submit.Current.IsOffscreen)
+                        throw new IOException("Окно импорта изменилось. Ничего не отправлено.");
+                    stop.ThrowIfCancellationRequested();
+                    submitting();
+                    Press(submit,stop);
+                    progress.Report(msg+" · Ждём окончания обработки в Spotify…");
+                } else {
+                    progress.Report(msg+" · Проверьте файлы в Spotify ("+group.Length+") и нажмите «Импортировать».");
+                }
                 expected=before+group.Length;
                 int stable=0;
                 await Wait(()=>{

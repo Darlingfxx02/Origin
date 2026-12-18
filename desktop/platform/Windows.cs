@@ -108,7 +108,9 @@ namespace Origin {
                     await editor.Save(ids,readerId,batch=>Send(new {kind="receipt",ids=batch}),c,q.cmd=="remove");
                 }
                 return;
+            case "resolve": installed=null; installedIds=null; Send(new {kind="resolved"}); return;
             case "import":
+            case "auto":
                 if(!Path.IsPathRooted(folder) || ids.Length==0) throw new IOException("Проверьте папку «Музыка» и очередь.");
                 var catalog=Catalog.Load().rows.ToDictionary(t=>t.id);
                 if(ids.Any(id=>!catalog.ContainsKey(id)) || ids.Select(id=>catalog[id].oid).Distinct().Count()!=ids.Length)
@@ -120,21 +122,32 @@ namespace Origin {
                 var files=new List<string>();
                 using(var http=new HttpClient(new HttpClientHandler {AllowAutoRedirect=false,UseCookies=false,UseDefaultCredentials=false})) {
                     http.DefaultRequestHeaders.UserAgent.ParseAdd("Origin/0.4");
-                    foreach(var id in ids) {
+                    for(int i=0;i<ids.Length;i+=3) {
                         c.ThrowIfCancellationRequested();
-                        var song=catalog[id];
-                        Send(new {kind="progress",text="Проверяем файл «"+song.title+"»…"});
-                        files.Add(await song.Install(folder,http,c));
+                        Send(new {kind="progress",text="Скачиваем и проверяем файлы…"});
+                        var next=ids.Skip(i).Take(3).Select(id=>catalog[id].Install(folder,http,c));
+                        files.AddRange(await Task.WhenAll(next));
                         Send(new {kind="count",n=files.Count});
                     }
                 }
                 installed=files.ToArray();installedIds=ids;
-                Send(new {kind="installed",ids=ids});return;
+                Send(new {kind="installed",ids=ids});
+                if(q.cmd=="auto") goto case "cloud";
+                return;
             case "cloud":
                 if(installed==null || !ids.SequenceEqual(installedIds)) throw new IOException("Сначала установите выбранные файлы.");
                 var batchFiles=installed;
-                installed=null;
-                await Spotify.Present(batchFiles,new ProgressSink(),c);
+                bool submitted=false;
+                try {
+                    await Spotify.Present(batchFiles,new ProgressSink(),c,()=>{ submitted=true; });
+                } catch {
+                    if(submitted) {
+                        installed=null; installedIds=null;
+                        Send(new {kind="blocked"});
+                    }
+                    throw;
+                }
+                installed=null; installedIds=null;
                 Send(new {kind="received",ids=ids});return;
             default: throw new IOException("Неизвестная команда.");
             }

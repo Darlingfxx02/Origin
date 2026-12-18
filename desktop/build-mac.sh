@@ -40,3 +40,4 @@ if [ -d "$dest/Origin.app" ]; then mv "$dest/Origin.app" "$work/old.app"; fi
 mv "$bundle" "$dest/"
 mv "$work/Origin-Mac.zip" "$dest/"
 echo "$dest/Origin-Mac.zip"
+bash desktop/installer/dmg.sh

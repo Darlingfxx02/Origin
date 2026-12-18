@@ -30,9 +30,39 @@ fn main() {
         println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path");
     } else {
         println!("cargo:rerun-if-changed=../windows/Origin.ico");
+        let version = env!("CARGO_PKG_VERSION");
+        let numbers = version.replace('.', ",");
+        let icon = dir.join("../windows/Origin.ico");
         fs::write(
             out.join("origin.rc"),
-            format!("1 ICON {:?}\n", dir.join("../windows/Origin.ico")),
+            format!(
+                r#"1 ICON {icon:?}
+1 VERSIONINFO
+FILEVERSION {numbers},0
+PRODUCTVERSION {numbers},0
+FILEOS 0x40004
+FILETYPE 1
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "Darlingfxx02\0"
+            VALUE "FileDescription", "Origin\0"
+            VALUE "FileVersion", "{version}.0\0"
+            VALUE "InternalName", "Origin\0"
+            VALUE "OriginalFilename", "Origin.exe\0"
+            VALUE "ProductName", "Origin\0"
+            VALUE "ProductVersion", "{version}\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
+"#
+            ),
         )
         .unwrap();
         if env::var("CARGO_CFG_TARGET_ENV").unwrap() == "msvc" {

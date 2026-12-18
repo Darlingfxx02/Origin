@@ -86,7 +86,6 @@ pub struct Queue {
     pub removed: HashSet<String>,
     pub installed: bool,
     pub blocked: bool,
-    pub cloud_attempted: bool,
 }
 impl Queue {
     pub fn finished(&self) -> bool {
@@ -377,7 +376,8 @@ impl App {
                 if self.queue.blocked
                     || self.queue.tracks.is_empty()
                     || self.queue.finished()
-                    || cloud && (!self.queue.installed || self.queue.cloud_attempted)
+                    || !self.idle()
+                    || cloud && !cfg!(windows)
                 {
                     return;
                 }
@@ -387,8 +387,17 @@ impl App {
                     .iter()
                     .map(|&i| &self.library.rows[i].id)
                     .collect();
-                self.queue.cloud_attempted = cloud;
-                self.cmd(json!({"cmd":if cloud{"cloud"}else{"import"},"identity":self.queue.identity,"ids":keys}),"Готовим очередь…");
+                let cmd = if !cloud {
+                    "import"
+                } else if self.queue.installed {
+                    "cloud"
+                } else {
+                    "auto"
+                };
+                self.cmd(
+                    json!({"cmd":cmd,"identity":self.queue.identity,"ids":keys}),
+                    "Готовим очередь…",
+                );
             }
             Dialog::Save => {
                 let ids = self.transfer.pending(&self.session.saved);
@@ -596,7 +605,7 @@ impl App {
                             self.status =
                                 "Сверка завершена. Проверьте версии перед переносом.".into()
                         }
-                        "import" | "cloud" if self.queue.finished() => {
+                        "import" | "cloud" | "auto" if self.queue.finished() => {
                             self.status = format!(
                                 "Передано · {}. Ранее отправлено · {}.",
                                 self.queue.received.len(),

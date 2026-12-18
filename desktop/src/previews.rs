@@ -46,6 +46,13 @@ fn desktop_flow() {
     h.get_by_label("Очередь").click();
     shot!("queue");
     assert_eq!(app!().page, Page::Queue);
+    h.get_by_label("В облако Spotify").click();
+    shot!("cloud");
+    assert!(matches!(app!().popup, Some(Dialog::Import)));
+    assert!(app!().bridge.sent.is_empty());
+    h.get_by_label("Отмена").click();
+    h.run_steps(4);
+    assert!(app!().popup.is_none() && app!().bridge.sent.is_empty());
 
     h.get_by_label("Лайки Spotify").click();
     shot!("likes");

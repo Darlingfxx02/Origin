@@ -310,7 +310,7 @@ impl Updater {
     #[cfg(test)]
     pub fn mock_release(&mut self) {
         self.available = Some(Release {
-            version: Version::new(0, 5, 1),
+            version: Version::new(0, 5, 2),
             artifact: Artifact {
                 size: 12823455,
                 sha256: String::new(),

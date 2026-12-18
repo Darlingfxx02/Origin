@@ -18,5 +18,9 @@ try {
     cargo build --release --locked --target x86_64-pc-windows-msvc
     if ($LASTEXITCODE) {throw 'Rust build failed'}
     Copy-Item target\x86_64-pc-windows-msvc\release\Origin.exe dist\Origin-Windows.exe -Force
-    Get-FileHash dist\Origin-Windows.exe
+    $version = (Get-Item dist\Origin-Windows.exe).VersionInfo.ProductVersion
+    if ($version -notmatch '^\d+\.\d+\.\d+$') {throw 'Expected a stable version'}
+    & makensis.exe /V2 "/DVERSION=$version" installer\Origin.nsi
+    if ($LASTEXITCODE) {throw 'Installer build failed'}
+    Get-FileHash dist\Origin-Setup.exe,dist\Origin-Windows.exe
 } finally { Pop-Location }

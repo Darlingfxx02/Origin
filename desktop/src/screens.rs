@@ -454,67 +454,54 @@ impl App {
                     SUB,
                 )
             }
-        } else if self.queue.installed {
-            if self.art.btn(
-                ui,
-                boxat(x, by, 180., 41.),
-                "FolderOpen",
-                "Открыть папку",
-                Secondary,
-            ) {
-                self.cmd(json!({"cmd":"folder"}), "")
-            }
-            if !self.queue.cloud_attempted
-                && self.art.btn(
+        } else {
+            if cfg!(windows) {
+                let installed = self.queue.installed;
+                if self.art.btn(
                     ui,
-                    boxat(r.right() - 203., by, 203., 41.),
-                    "SpotifyLogo",
-                    "Импорт в Spotify",
-                    Primary,
-                )
-            {
-                self.popup = Some(Dialog::Cloud)
-            }
-            if self.queue.cloud_attempted {
+                    boxat(x, by, 196., 42.),
+                    if installed {
+                        "FolderOpen"
+                    } else {
+                        "DownloadSimple"
+                    },
+                    if installed {
+                        "Открыть папку"
+                    } else {
+                        "Только скачать"
+                    },
+                    Secondary,
+                ) {
+                    if installed {
+                        self.cmd(json!({"cmd":"folder"}), "")
+                    } else {
+                        self.popup = Some(Dialog::Import);
+                    }
+                }
+            } else {
                 txt(
                     ui,
-                    x + 199.,
+                    x,
                     by + 21.,
-                    w - 200.,
-                    "Проверьте Spotify перед повторной отправкой.",
+                    w - 235.,
+                    "Origin сам выберет файлы и отправит партии.",
                     13.,
                     false,
                     SUB,
-                )
+                );
             }
-        } else {
-            let win = cfg!(windows);
-            txt(
-                ui,
-                x,
-                by + 21.,
-                w - 230.,
-                if win {
-                    "Папка «Музыка / Origin»"
-                } else {
-                    "Откройте «Добавленные файлы» в Spotify."
-                },
-                13.,
-                false,
-                SUB,
-            );
             if self.art.btn(
                 ui,
-                boxat(r.right() - 206., by, 206., 42.),
-                if win { "DownloadSimple" } else { "SpotifyLogo" },
-                if win {
-                    "Установить треки"
-                } else {
-                    "Импорт в Spotify"
-                },
+                boxat(r.right() - 213., by, 213., 42.),
+                "SpotifyLogo",
+                "В облако Spotify",
                 Primary,
             ) {
-                self.popup = Some(Dialog::Import)
+                self.popup = Some(if cfg!(windows) {
+                    Dialog::Cloud
+                } else {
+                    Dialog::Import
+                })
             }
         }
     }

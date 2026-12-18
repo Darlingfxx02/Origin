@@ -134,5 +134,30 @@ final class Fetcher: NSObject, URLSessionTaskDelegate {
         try Task.checkCancellation()
         return try track.save(Data(contentsOf: file, options: .mappedIfSafe), in: folder)
     }
+    // Keep requests bounded and preserve catalog order regardless of completion order.
+    func receiveBatch(_ tracks: [Recording], in folder: URL) async throws -> [URL] {
+        guard (1...BatchPlan.limit).contains(tracks.count) else { throw Problem("Проверьте размер партии.") }
+        _ = session // Initialize before starting concurrent tasks.
+        return try await withThrowingTaskGroup(of: (Int,URL).self) { group in
+            var result: [Int:URL] = [:]
+            var next = 0
+            while next < min(3,tracks.count) {
+                let i = next
+                group.addTask { (i, try await self.receive(tracks[i], in:folder)) }
+                next += 1
+            }
+            while let (i,file) = try await group.next() {
+                try Task.checkCancellation()
+                result[i] = file
+                if next < tracks.count {
+                    let j = next
+                    group.addTask { (j, try await self.receive(tracks[j], in:folder)) }
+                    next += 1
+                }
+            }
+            guard result.count == tracks.count else { throw Problem("Партия загружена не полностью.") }
+            return tracks.indices.compactMap { result[$0] }
+        }
+    }
     func close() { session.invalidateAndCancel() }
 }

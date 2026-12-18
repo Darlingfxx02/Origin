@@ -222,6 +222,14 @@ final class ImportState: ObservableObject {
                 let pending = test ? demos : tracks.filter { !ledger.submitted.contains($0.oid) }
                 if !test { locked = true }
                 let plan = BatchPlan(pending)
+                // The picker remembers the last folder. Keep its parent small and
+                // predictable even when the previous batch was already cleaned up.
+                let batches = try fm.url(for: .cachesDirectory, in: .userDomainMask,
+                    appropriateFor: nil, create: true).appendingPathComponent("app.origin.spotifyimport/Batches", isDirectory: true)
+                try fm.createDirectory(at: batches, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                guard batches.resolvingSymlinksInPath().standardizedFileURL == batches.standardizedFileURL else {
+                    throw Problem("Проверьте папку временных файлов Origin.")
+                }
                 var lastTotal: Int?
                 for (idx, group) in plan.groups.enumerated() {
                     try Task.checkCancellation()
@@ -232,7 +240,7 @@ final class ImportState: ObservableObject {
                     if let lastTotal, before != lastTotal {
                         throw Problem("Медиатека изменилась. Проверьте раздел «Добавленные файлы».")
                     }
-                    let dir = fm.temporaryDirectory.appendingPathComponent(
+                    let dir = batches.appendingPathComponent(
                         "Origin-" + UUID().uuidString, isDirectory: true)
                     try fm.createDirectory(
                         at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -241,24 +249,22 @@ final class ImportState: ObservableObject {
                         if test || ledger.uncertain.isEmpty { try? fm.removeItem(at: dir) }
                     }
                     var urls = [URL]()
-                    for track in group {
-                        try Task.checkCancellation()
-                        if test {
+                    if test {
+                        for track in group {
+                            try Task.checkCancellation()
                             let name = "Test-\(track.id).mp3"
                             guard let from = Bundle.main.resourceURL?.appendingPathComponent("Preview/\(name)")
                             else { throw Problem("Нет демофайлов.") }
                             let to = dir.appendingPathComponent(name)
                             try fm.copyItem(at: from, to: to)
                             urls.append(to)
-                        } else {
-                            status = "Получаем и проверяем «\(track.title)»…"
-                            urls.append(try await fetcher.receive(track, in: dir))
                         }
+                    } else {
+                        status = "Скачиваем и проверяем файлы…"
+                        urls = try await fetcher.receiveBatch(group, in: dir)
                     }
                     status = "Сверяем файлы в окне Spotify…"
-                    try await driver.prepare(urls) {
-                        self.status = "В диалоге «Открыть» Spotify нажмите / один раз. Origin сам укажет путь."
-                    }
+                    try await driver.prepare(urls)
                     if test {
                         try await driver.discardPreview(group.count)
                         lastTotal = before
