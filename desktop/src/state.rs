@@ -238,7 +238,7 @@ impl App {
         self.failed = true;
     }
     pub fn cmd(&mut self, v: Value, message: &str) {
-        if !self.idle() {
+        if self.close || !self.idle() {
             return;
         }
         self.failed = false;
@@ -253,6 +253,9 @@ impl App {
         }
     }
     pub fn stop(&mut self) {
+        if self.stopped || self.busy.is_empty() {
+            return;
+        }
         self.stopped = true;
         let _ = self.bridge.send(json!({"cmd":"cancel"}));
     }
@@ -515,7 +518,7 @@ impl App {
                             group.push(s)
                         }
                     }
-                    self.status = format!("В окне Spotify · {} треков", self.transfer.window.len());
+                    self.status = format!("В окне Spotify · {}", self.transfer.window.len());
                 }
                 "library" => {
                     let likes = songs(&mut event);
@@ -629,7 +632,14 @@ impl App {
                     let cmd = std::mem::take(&mut self.busy);
                     if self.stopped {
                         self.failed = false;
-                        self.status = "Остановлено. Полученные результаты сохранены.".into()
+                        self.status = if cmd == "spotify" {
+                            format!(
+                                "Остановлено. В окне Spotify · {}",
+                                self.transfer.window.len()
+                            )
+                        } else {
+                            "Остановлено. Полученные результаты сохранены.".into()
+                        };
                     }
                     if self.stopped || self.failed {
                         continue;

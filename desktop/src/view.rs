@@ -37,23 +37,32 @@ impl App {
             return;
         }
         self.poll();
-        if ctx.input(|i| {
-            i.events
-                .iter()
-                .any(|e| matches!(e, egui::Event::WindowFocused(true)))
-        }) && self.status.is_empty()
+        // Native::drop bounds shutdown of the Windows helper even if a read never
+        // replies. Writes still need their receipts and cleanup before we exit.
+        let windows_read = cfg!(windows)
+            && matches!(
+                self.busy.as_str(),
+                "spotify" | "yandex" | "login" | "resume"
+            );
+        if self.close && (self.idle() || windows_read) {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if !self.idle() || !self.queue.removed.is_empty() {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                if !self.close {
+                    self.popup = Some(Dialog::Close);
+                }
+            }
+        } else if self.status.is_empty()
+            && ctx.input(|i| {
+                i.events
+                    .iter()
+                    .any(|e| matches!(e, egui::Event::WindowFocused(true)))
+            })
         {
             self.refresh_devices()
-        }
-        if ctx.input(|i| i.viewport().close_requested())
-            && !self.close
-            && (!self.idle() || !self.queue.removed.is_empty())
-        {
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.popup = Some(Dialog::Close);
-        }
-        if self.close && self.idle() {
-            ctx.send_viewport_cmd(ViewportCommand::Close)
         }
         ctx.request_repaint_after(Duration::from_millis(if self.idle() { 350 } else { 70 }));
         CentralPanel::default()
@@ -494,5 +503,72 @@ impl App {
                 }
             },
         )
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use crate::bridge::Bridge;
+    use serde_json::json;
+
+    #[test]
+    fn confirmed_close_does_not_wait_for_stuck_reads_but_waits_for_writes() {
+        for cmd in ["spotify", "yandex", "login", "resume", "remove"] {
+            let ctx = Context::default();
+            let mut app = App::new(&ctx, Bridge::offline());
+            app.cmd(json!({"cmd":cmd}), "");
+            let mut input = RawInput::default();
+            input
+                .viewports
+                .get_mut(&ViewportId::ROOT)
+                .unwrap()
+                .events
+                .push(ViewportEvent::Close);
+            let frame = ctx.run(input.clone(), |ctx| app.draw(ctx));
+            assert!(frame.viewport_output[&ViewportId::ROOT]
+                .commands
+                .contains(&ViewportCommand::CancelClose));
+            assert!(app.popup == Some(Dialog::Close));
+            assert!(!app.stopped);
+
+            app.execute(Dialog::Close);
+            let frame = ctx.run(RawInput::default(), |ctx| app.draw(ctx));
+            assert_eq!(app.bridge.sent.last().unwrap()["cmd"], "cancel");
+            assert_eq!(
+                frame.viewport_output[&ViewportId::ROOT]
+                    .commands
+                    .contains(&ViewportCommand::Close),
+                cmd != "remove",
+                "{cmd}"
+            );
+            if cmd == "remove" {
+                let frame = ctx.run(input, |ctx| app.draw(ctx));
+                assert!(frame.viewport_output[&ViewportId::ROOT]
+                    .commands
+                    .contains(&ViewportCommand::CancelClose));
+            }
+        }
+    }
+
+    #[test]
+    fn stopping_spotify_once_keeps_the_count_after_cancellation() {
+        let mut app = App::new(&Context::default(), Bridge::offline());
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.bridge.rx = rx;
+        app.read("spotify");
+        tx.send(json!({"kind":"spotify","songs":[{"title":"Test","artist":"Artist"}]}))
+            .unwrap();
+        app.poll();
+        app.stop();
+        app.stop();
+        assert_eq!(&app.bridge.sent[1..], &[json!({"cmd":"cancel"})]);
+        tx.send(json!({"kind":"error","text":"Остановлено"}))
+            .unwrap();
+        tx.send(json!({"kind":"done"})).unwrap();
+        app.poll();
+        assert!(app.idle() && !app.failed);
+        assert_eq!(app.transfer.window.len(), 1);
+        assert!(app.status.contains("Spotify · 1"));
     }
 }

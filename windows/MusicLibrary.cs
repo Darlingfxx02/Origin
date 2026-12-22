@@ -332,6 +332,11 @@ namespace Origin {
                                                     "https://api.spotify.com/v1/" + path)) {
                 req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", access);
                 using (var res = await http.SendAsync(req, cancel)) {
+                    if (res.StatusCode == HttpStatusCode.Forbidden) {
+                        var body = await res.Content.ReadAsStringAsync();
+                        if (body.IndexOf("user may not be registered", StringComparison.OrdinalIgnoreCase) >= 0)
+                            throw new IOException("Spotify (403). Попросите автора Origin добавить ваш аккаунт в User Management.");
+                    }
                     if ((int)res.StatusCode == 429)
                         throw new IOException("Лимит запросов Spotify. Продолжите позже.");
                     if (!res.IsSuccessStatusCode)
