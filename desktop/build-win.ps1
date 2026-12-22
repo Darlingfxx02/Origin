@@ -11,7 +11,7 @@ try {
     $work = Join-Path ([System.IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
     New-Item -ItemType Directory -Path $work | Out-Null
     try {
-        Copy-Item ..\windows\Queue.cs,..\windows\MusicLibrary.cs,..\windows\Spotify.cs,..\windows\LocalMusic.cs,platform\Windows.cs,..\catalog\replacements.json -Destination $work
+        Copy-Item ..\windows\Queue.cs,..\windows\MusicLibrary.cs,..\windows\Spotify.cs,..\windows\LocalMusic.cs,..\windows\YandexLikes.cs,platform\Windows.cs,..\catalog\replacements.json -Destination $work
         [IO.File]::WriteAllText((Join-Path $work 'client.txt'),$env:VITE_SPOTIFY_CLIENT_ID,[Text.Encoding]::ASCII)
         Push-Location $work
         try { & "$PSScriptRoot\platform\windows.ps1" -Test } finally { Pop-Location }

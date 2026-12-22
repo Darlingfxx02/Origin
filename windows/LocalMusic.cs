@@ -98,6 +98,14 @@ namespace Origin {
             var root = AutomationElement.FromHandle(handle);
             if (root == null || Handle(ya) != handle)
                 throw new IOException("Окно приложения закрылось.");
+            if (ya) {
+                var likes = YandexLikes.Read(handle, cancel);
+                if (likes != null) {
+                    if (likes.Count == 0)
+                        throw new IOException("В «Мне нравится» не видно треков. Прокрутите список и повторите чтение.");
+                    return likes; // The flat playlist exposes no ScrollPattern. Scroll manually.
+                }
+            }
             AutomationElement first = null;
             var result = new List<Song>();
             // Avoid walking every nested group (player, sidebar and recommendations) for each row.

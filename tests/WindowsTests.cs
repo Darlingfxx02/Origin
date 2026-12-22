@@ -23,6 +23,23 @@ namespace Origin {
             Check(LocalMusic.SpotifyCells("Artist", "1:00", new[] { "Artist" }) == null, "missing title");
         }
 
+        static void YandexRows() {
+            var list = new YandexLikes();
+            const string song = "music-application://desktop/album/track?albumId=1&trackId=";
+            const string artist = "music-application://desktop/artist?artistId=";
+            list.AddLink(artist + "9", "Артист Before", true);
+            list.AddLink(song + "42", "Трек Duet", true);
+            list.AddLink(artist + "1", "Артист First", true);
+            list.AddLink(artist + "2", "Артист Second", true);
+            list.AddLink(song + "43", "Трек Offscreen", false);
+            list.AddLink(artist + "3", "Артист Offscreen", true);
+            list.AddLink(song + "invalid", "Трек Invalid", true);
+            list.AddLink(artist + "4", "Артист Other", true);
+            var rows = list.Songs();
+            Check(rows.Count == 1 && rows[0].Id == "42" && rows[0].Title == "Duet" &&
+                  rows[0].Artist == "First, Second", "visible Yandex tracks and credits");
+        }
+
         sealed class SpotifyStub : HttpMessageHandler {
             internal bool forbidden;
             protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage req, CancellationToken c) {
@@ -91,6 +108,7 @@ namespace Origin {
             Check(AppDomain.CurrentDomain.SetupInformation.TargetFrameworkName == ".NETFramework,Version=v4.8",
                   "OriginKit must use .NET Framework 4.8 defaults");
             Cells();
+            YandexRows();
             Library().GetAwaiter().GetResult();
             BlockedRead(true).GetAwaiter().GetResult();
             BlockedRead(false).GetAwaiter().GetResult();
