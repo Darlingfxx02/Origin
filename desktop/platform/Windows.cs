@@ -10,6 +10,9 @@ using System.Collections.Generic;
 using System.Security.Cryptography;
 using System.Web.Script.Serialization;
 
+// csc.exe alone defaults to legacy TLS. Use the OS protocol defaults for HttpClient.
+[assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
+
 namespace Origin {
     // Only the parent process's anonymous pipes carry actions and metadata.
     internal static class Platform {
@@ -109,6 +112,35 @@ namespace Origin {
         static string Hash(string id) {
             using(var h=SHA256.Create()) return BitConverter.ToString(h.ComputeHash(Encoding.UTF8.GetBytes(id))).Replace("-","").ToLowerInvariant();
         }
+        // Commands are serialized, but a synchronous UI Automation call can outlive
+        // cancellation. Keep at most one such read and never publish its late result.
+        internal static Task PendingRead {get; private set;}
+        static async Task DrainRead(Task work) {
+            // A timed-out UIA call can still throw when the other window closes.
+            try { await work; } catch(Exception) { }
+        }
+        internal static async Task<T> ReadWithTimeout<T>(Func<CancellationToken,T> read,
+                                                         CancellationToken stop, int timeout = 10000) {
+            stop.ThrowIfCancellationRequested();
+            if(PendingRead != null && !PendingRead.IsCompleted)
+                throw new IOException("Окно ещё не ответило. Повторите чтение позже или перезапустите Origin.");
+            using(var limit=CancellationTokenSource.CreateLinkedTokenSource(stop)) {
+                var token=limit.Token;
+                var work=Task.Run(()=>read(token),token);
+                try {
+                    if(await Task.WhenAny(work,Task.Delay(timeout,token))!=work) {
+                        PendingRead=DrainRead(work);
+                        stop.ThrowIfCancellationRequested();
+                        throw new IOException("Окно не ответило за 10 секунд. Откройте список треков и повторите чтение.");
+                    }
+                    var result=await work;
+                    stop.ThrowIfCancellationRequested();
+                    return result;
+                } finally {
+                    limit.Cancel();
+                }
+            }
+        }
         static async Task Perform(Command q, CancellationToken c) {
             var ids=q.ids??new string[0];
             switch(q.cmd) {
@@ -136,11 +168,17 @@ namespace Origin {
                 var seen=new HashSet<string>();
                 int stale=0;
                 for(int i=0;i<600;i++){
-                    bool moved;
-                    var items=LocalMusic.Read(handle,ya,q.scroll,c,out moved).Where(t=>seen.Add(t.Unique)).ToArray();
+                    var page=await ReadWithTimeout(token=>{
+                        bool moved;
+                        var songs=LocalMusic.Read(handle,ya,q.scroll,token,out moved);
+                        return new {songs,moved};
+                    },c);
+                    c.ThrowIfCancellationRequested();
+                    var items=page.songs.Where(t=>seen.Add(t.Unique)).ToArray();
                     stale=items.Length==0?stale+1:0;
                     if(items.Length>0) Send(new {kind=q.cmd,songs=Songs(items)});
-                    if(moved && stale>=3) break;
+                    // Allow time for manual scrolling, but don't wait 600 cycles on a short list.
+                    if(stale >= (page.moved ? 3 : 18)) break;
                     await Task.Delay(850,c);
                 }
                 return;

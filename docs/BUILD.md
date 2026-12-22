@@ -27,7 +27,18 @@ rustup target add x86_64-pc-windows-msvc
 .\desktop\build-win.ps1
 ```
 
-Скрипт компилирует системный модуль через csc.exe, встраивает его в Rust-бинарник и создаёт `desktop\dist\Origin-Windows.exe`. Мастер `desktop\dist\Origin-Setup.exe` использует NSIS Modern UI 2 и устанавливает Origin в папку текущего пользователя. При запуске Origin извлекает модуль во временную папку, общается с ним через стандартные потоки и удаляет папку при завершении.
+Скрипт выполняет тесты C# и Rust, компилирует системный модуль через csc.exe, встраивает его в Rust-бинарник и создаёт `desktop\dist\Origin-Windows.exe`. Мастер `desktop\dist\Origin-Setup.exe` использует NSIS Modern UI 2 и устанавливает Origin в папку текущего пользователя. При запуске Origin извлекает модуль во временную папку, общается с ним через стандартные потоки и удаляет папку при завершении.
+
+Чтобы собрать обе программы на Windows через LLVM-MinGW, добавьте его каталог `bin` в PATH. Нужен работающий компоновщик для хостовой версии Rust. В PowerShell с заданным `VITE_SPOTIFY_CLIENT_ID` выполните
+
+```powershell
+rustup target add x86_64-pc-windows-gnullvm
+$env:CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER = 'x86_64-w64-mingw32-clang'
+$env:CC_x86_64_pc_windows_gnullvm = 'x86_64-w64-mingw32-clang'
+$env:CXX_x86_64_pc_windows_gnullvm = 'x86_64-w64-mingw32-clang++'
+$env:AR_x86_64_pc_windows_gnullvm = 'llvm-ar'
+.\desktop\build-win.ps1 -Target x86_64-pc-windows-gnullvm
+```
 
 Для релиза 0.5.8 модуль C# собран на Windows, а сам исполняемый файл — через LLVM-MinGW с целью `x86_64-pc-windows-gnullvm`. Для повторения этой сборки скопируйте собранный `OriginKit.exe` в `desktop/generated` на машине сборки. Добавьте `bin` из LLVM-MinGW в PATH и выполните
 
@@ -40,7 +51,7 @@ export AR_x86_64_pc_windows_gnullvm=llvm-ar
 cargo build --manifest-path desktop/Cargo.toml --release --locked --target x86_64-pc-windows-gnullvm
 mkdir -p desktop/dist
 cp desktop/target/x86_64-pc-windows-gnullvm/release/Origin.exe desktop/dist/Origin-Windows.exe
-makensis -DVERSION=0.5.8 desktop/installer/Origin.nsi
+makensis -INPUTCHARSET UTF8 -DVERSION=0.5.8 desktop/installer/Origin.nsi
 ```
 
 ## Проверки
